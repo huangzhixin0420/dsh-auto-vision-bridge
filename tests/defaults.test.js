@@ -1,7 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Config, resolveConfig } from "../index.js";
 import { DEFAULT_PROMPT } from "../lib/vision-client.js";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const manifest = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+
+/** 收集仓库里的运行时代码（不含测试与 node_modules），用于「依赖零引用」断言。 */
+function runtimeSources() {
+  const files = ["index.js", "client.js"];
+  for (const name of readdirSync(join(ROOT, "lib"))) {
+    if (name.endsWith(".js")) files.push(join("lib", name));
+  }
+  return files.map((rel) => ({ rel, text: readFileSync(join(ROOT, rel), "utf8") }));
+}
 
 /**
  * 默认值这一层最容易静默失效：改了 schema 里的 .default()，看着像改了，
@@ -70,4 +85,58 @@ test("默认提示词要求结构化转写、禁止复述任务、末尾给摘�
   // 摘要落在末尾 —— 转写超阈值时摘要保留头尾，末尾这条正好保住。
   assert.match(DEFAULT_PROMPT, /摘要：/);
   assert.ok(DEFAULT_PROMPT.length < 500, "提示词别长到喧宾夺主");
+});
+
+/**
+ * 清单契约：依赖、兼容矩阵与脚本。
+ *
+ * 这三样都不影响单次识图的行为，但会随宿主发版腐烂：
+ * 枚举式 rc 列表每出一个 rc 就要手改一次，忘改的后果是插件被宿主判成不兼容而装不上；
+ * 零 import 的依赖只会白占安装体积、拖长安装时间，还多一个供应链面。
+ * 所以在这里把它们锁住。
+ */
+
+test("zod 零 import：不得出现在 dependencies 里", () => {
+  // schema 全走 @deepseek-ai/schemastery；zod 写在这里但没人 import 过。
+  assert.equal(manifest.dependencies?.zod, undefined, "zod 已无引用，不应再声明");
+  const offenders = runtimeSources().filter(({ text }) => /from\s+["']zod["']|require\(["']zod["']\)/.test(text));
+  assert.deepEqual(offenders.map((item) => item.rel), [], "有文件重新 import zod 了");
+});
+
+test("storage-domain 已由自管文件存储取代：不得出现在 peerDependencies 里", () => {
+  // 0.5.0 起落盘改 lib/history-store.js 的 createFileStore，插件不再读它的 API。
+  // 声明成 peer 会让宿主把它纳入兼容性校验，白白多一条会腐烂的版本约束。
+  assert.equal(
+    manifest.peerDependencies?.["@deepseek-ai/dsh-storage-domain"],
+    undefined,
+    "storage-domain 已无引用，不应再声明 peer",
+  );
+  const offenders = runtimeSources().filter(({ text }) => text.includes("@deepseek-ai/dsh-storage-domain"));
+  assert.deepEqual(offenders.map((item) => item.rel), [], "有文件重新 import storage-domain 了");
+});
+
+test("兼容矩阵用区间而不是 rc 枚举", () => {
+  // 宿主只读 engines.dsh 与 peerDependencies（dsh-app-boot/lib/index.js:1102-1123 的 unmetRequirements），
+  // dsh.compatibility.dsh 不参与任何校验；它唯一的用途是可读性，
+  // 写成枚举就每发一个 rc 都要改，且漏改一次就再也对不上。
+  const compat = manifest.dsh?.compatibility?.dsh;
+  assert.equal(typeof compat, "string");
+  assert.doesNotMatch(compat, /\|\|/, "兼容范围不应是离散枚举的并集");
+  assert.match(compat, /^>=0\.2\.2-rc\.1 <0\.3\.0$/, "应收敛成「0.2.2-rc.1 起、0.3.0 之前」一个区间");
+  // dsh-* 的 peer 与它同风格：宿主对每个 @deepseek-ai/dsh-* peer 做同一套 semver 判定。
+  const tools = manifest.peerDependencies?.["@deepseek-ai/dsh-tools"];
+  assert.equal(tools, ">=0.2.2-rc.1 <0.3.0", "dsh-tools peer 应与 compatibility.dsh 同风格区间");
+  // 不要顺手加 engines.dsh：宿主一旦看到它，就只认它、完全忽略 peer，
+  // 而它的语义没有在本机宿主上实测过，赌错的后果是插件被判不兼容。
+  assert.equal(manifest.engines?.dsh, undefined, "未实测的 engines.dsh 不要加");
+});
+
+test("npm run check 逐个语法校验 index/client/lib", () => {
+  const check = manifest.scripts?.check;
+  assert.equal(typeof check, "string", "缺少 npm run check");
+  // node --check 一次只校验一个文件（实测多参数时后面的错误被静默忽略），
+  // 所以脚本必须是「显式两次 + 循环拷 lib」的形状，不能是 node --check a b c。
+  assert.match(check, /node --check index\.js/);
+  assert.match(check, /node --check client\.js/);
+  assert.match(check, /lib\//);
 });

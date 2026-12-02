@@ -132,3 +132,71 @@ test("目录常量指向插件自己的地盘，旧目录只读兼容", () => {
   assert.match(defaultHistoryDir(), /\/\.dsh\/auto-vision-bridge\/history$/);
   assert.match(legacyHistoryDir(), /\/\.dsh\/storages\/auto_vision_bridge\/events$/);
 });
+
+test("文件存储：cleanupTemps 清掉写失败残留的 .json.tmp（主目录与旧目录都扫）", async () => {
+  await withStore(async (dir) => {
+    const legacy = await mkdtemp(join(tmpdir(), "avb-legacy-tmp-"));
+    try {
+      const store = createFileStore({ dir, readDirs: [legacy] });
+      await store.put("1700000000010-ok", sample());
+      // 模拟写入中断/磁盘满留下的残骸：它们不是合法记录，entries() 看不见。
+      await writeFile(join(dir, "1700000000011-dead.json.tmp"), '{"version":1,"record":{"time":', "utf8");
+      await writeFile(join(legacy, "1600000000012-dead.json.tmp"), "半截", "utf8");
+
+      assert.equal((await store.entries()).length, 1, "残骸不应出现在 entries() 里");
+      const removed = await store.cleanupTemps();
+      assert.equal(removed, 2);
+      assert.deepEqual(await readdir(dir), ["1700000000010-ok.json"]);
+      assert.deepEqual(await readdir(legacy), []);
+    } finally {
+      await rm(legacy, { recursive: true, force: true });
+    }
+  });
+});
+
+test("文件存储：读端校验 version —— 过新跳过并 warn，缺失按 legacy 兼容读", async () => {
+  await withStore(async (dir) => {
+    const warnings = [];
+    const store = createFileStore({ dir, onWarn: (message) => warnings.push(message) });
+    // 正常版本。
+    await writeFile(
+      join(dir, "1700000000020-v1.json"),
+      JSON.stringify({ version: 1, record: sample({ time: 1700000000020 }) }),
+      "utf8",
+    );
+    // 未来版本：字段含义未知，必须跳过而不是猜。
+    await writeFile(
+      join(dir, "1700000000021-future.json"),
+      JSON.stringify({ version: 99, record: sample({ time: 1700000000021 }) }),
+      "utf8",
+    );
+    // 缺 version 的 legacy 文件：生产数据里存在，必须还能读。
+    await writeFile(
+      join(dir, "1600000000022-legacy.json"),
+      JSON.stringify({ record: sample({ time: 1600000000022, model: "legacy" }) }),
+      "utf8",
+    );
+
+    const rows = await store.entries();
+    assert.deepEqual(rows.map(([key]) => key), ["1700000000020-v1", "1600000000022-legacy"]);
+    assert.equal(rows[1][1].model, "legacy");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /版本过新.*99/);
+    // 单条 get 也要按同样的规则跳过未知版本。
+    assert.equal(await store.get("1700000000021-future"), undefined);
+  });
+});
+
+test("文件存储：并发批量读保持顺序稳定（time 降序）", async () => {
+  await withStore(async (dir) => {
+    const store = createFileStore({ dir });
+    const base = 1700000000000;
+    // 故意把时间戳打乱写入，读取结果必须按 time 降序，与写入顺序/完成顺序无关。
+    const times = Array.from({ length: 40 }, (_, index) => base + index);
+    const shuffled = [...times].sort(() => Math.random() - 0.5);
+    await Promise.all(shuffled.map((time) => store.put(`${time}-k`, sample({ time }))));
+    const rows = await store.entries();
+    assert.equal(rows.length, 40);
+    assert.deepEqual(rows.map(([, record]) => record.time), [...times].reverse());
+  });
+});

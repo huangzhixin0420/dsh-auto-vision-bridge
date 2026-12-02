@@ -12,14 +12,15 @@ function deepFreeze(value) {
   return Object.freeze(value);
 }
 
-function clientRequire(models, id) {
+function clientRequire(models, id, reactHooks) {
   if (id === "react/jsx-runtime") {
     const element = (type, props, key) => ({ type, props, key });
     return { jsx: element, jsxs: element };
   }
   if (id === "react") {
     // 识图历史页用到 useState/useEffect；测试里只提供最小替身。
-    return {
+    // 需要观察副作用（轮询定时器）的用例通过 reactHooks 覆盖。
+    return reactHooks ?? {
       useState: (init) => [typeof init === "function" ? init() : init, () => {}],
       useEffect: () => {},
     };
@@ -30,12 +31,19 @@ function clientRequire(models, id) {
         this.scope = scope;
         this.fields = fields;
         this.secrets = secrets;
+        this.specs = new Map(fields.map((item) => [item.field, item]));
         models.push(this);
       }
       shell() {
         return { available: true, writable: true, dirty: false, invalid: false, saving: false, failed: false };
       }
-      field(name) { return { text: String(this.scope.getSnapshot().value?.[name] ?? "") }; }
+      // 照抄宿主 SettingsFormModel.field()：字段没在注册列表里就抛
+      // `plugin card has no field …`。旧 mock 对任何字段都返回空文本，
+      // 于是「漏注册 historyRetentionDays」这种 P1 在测试里静默通过。
+      field(name) {
+        if (!this.specs.has(name)) throw new Error(`plugin card has no field ${name}`);
+        return { text: String(this.scope.getSnapshot().value?.[name] ?? "") };
+      }
       bind(project) {
         const store = {
           snapshot: project(),
@@ -137,18 +145,38 @@ async function loadClient(extra = {}) {
   const code = await readFile(new URL("../client.js", import.meta.url), "utf8");
   const models = [];
   let definition;
+  const { reactHooks, ...sandboxExtra } = extra;
+  const frames = [];
   const sandbox = {
     window: { __ModuleLoader__: { load(value) { definition = value; } } },
     document: { body: null },
     MutationObserver: class { observe() {} disconnect() {} },
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
-    // 清理器用 setTimeout 做节流，沙箱必须有真定时器。
-    setTimeout, clearTimeout,
-    ...extra,
+    // 清理器的节流改成一帧（rAF）合批；沙箱里用 0ms 定时器冒充「下一帧」。
+    // 帧句柄单独记账，用例才能断言「一帧只扫一次」和「卸载时撤销待执行帧」。
+    requestAnimationFrame(callback) {
+      const handle = setTimeout(() => { frames.pop(); callback(0); }, 0);
+      frames.push(handle);
+      return handle;
+    },
+    cancelAnimationFrame(handle) {
+      const index = frames.indexOf(handle);
+      if (index >= 0) frames.splice(index, 1);
+      clearTimeout(handle);
+    },
+    // 客户端会挂 15 秒的取数兜底定时器；测试里必须 unref，
+    // 否则用例跑完了还要陪着它等满 15 秒才退出。
+    setTimeout(callback, ms) {
+      const handle = setTimeout(callback, ms);
+      if (typeof handle?.unref === "function") handle.unref();
+      return handle;
+    },
+    clearTimeout,
+    ...sandboxExtra,
   };
   vm.runInNewContext(code, sandbox, { filename: "client.js" });
-  const exports = definition.factory((id) => clientRequire(models, id));
-  return { exports, models };
+  const exports = definition.factory((id) => clientRequire(models, id, reactHooks));
+  return { exports, models, frames };
 }
 
 // 旧会话里已经落盘的转写块（带 START/END 标记）。
@@ -196,25 +224,39 @@ test("client 初次扫描覆盖刷新，MutationObserver 覆盖新增多文本�
       };
     },
   };
-  const { exports } = await loadClient({
+  const { exports, frames } = await loadClient({
     document,
     MutationObserver: FakeMutationObserver,
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
   });
   const { ctx } = settingsContext();
   exports.apply(ctx);
+  // 首帧也走 rAF 合批：刷新后的持久消息在下一帧内被剥掉，不必等 300ms。
+  assert.equal(frames.length, 1, "首帧扫描应排在下一帧，而不是同步执行");
+  await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(nodes[0].data, "前文后文");
   assert.equal(observer.options.childList, true);
   assert.equal(observer.options.subtree, true);
   assert.equal(observer.options.characterData, true);
 
   nodes.push({ data: `甲${marked}乙${marked}丙` });
+  // 流式输出一帧内会触发多次 mutation：必须合批，只扫一次。
   observer.callback();
-  // 清理器已改 300ms 节流：观察器回调只调度，不立即扫描。
-  await new Promise((resolve) => setTimeout(resolve, 350));
+  observer.callback();
+  observer.callback();
+  assert.equal(frames.length, 1, "同一帧内的连续变更只排一次扫描");
+  await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(nodes[1].data, "甲乙丙");
+
+  // 卸载时必须撤销待执行帧，否则组件销毁后还会扫一棵已经没人管的树。
+  nodes.push({ data: `丁${marked}戊` });
+  observer.callback();
+  assert.equal(frames.length, 1);
   ctx.disposers.at(-1)();
+  assert.equal(frames.length, 0, "卸载必须撤销待执行帧");
   assert.equal(observer.disconnected, true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(nodes[2].data, `丁${marked}戊`, "撤销后的帧不应再扫描");
 });
 
 /**
@@ -340,13 +382,20 @@ test("仅图片消息的空气泡被隐藏，图片与用户文字气泡不受�
   });
   const { ctx } = settingsContext();
   exports.apply(ctx);
+  // 首帧扫描排在 rAF 上，剥标记与隐藏空气泡都在下一帧完成。
+  await new Promise((resolve) => setTimeout(resolve, 0));
 
   const empty = document.byName("empty-bubble");
   assert.equal(empty.bubble.style.display, "none");
   assert.equal(empty.bubble.getAttribute("data-auto-vision-empty-bubble"), "true");
+  // CSS 兜底：START 所在的 text 父元素剥空后加 hidden（不是 display:none），
+  // 这样 React 重渲染把正文写回来时容器仍然不显示。
+  assert.equal(empty.bubble.getAttribute("hidden"), "");
 
   const withText = document.byName("text-bubble");
   assert.notEqual(withText.bubble.style.display, "none");
+  // 剥完还剩用户文字：绝不能给容器加 hidden，否则把用户的话一起藏了。
+  assert.equal(withText.bubble.getAttribute("hidden"), null);
   assert.equal(withText.bubble.getAttribute("data-auto-vision-empty-bubble"), null);
   assert.equal(withText.bubble.textContent, "用户文字");
 
@@ -376,7 +425,7 @@ test("顶层设置复用 auto-vision-bridge 配置，只保留模型池与并发
   // 不再有端点、凭据与独立的视觉模型字段；
   // 截断配置也已删除（2026-11-10 起转写全文进会话事件，不再截断落盘）。
   assert.deepEqual(covered.sort(), [
-    "cooldownMs", "enabled", "failureThreshold", "maxConcurrent",
+    "cooldownMs", "enabled", "failureThreshold", "historyRetentionDays", "maxConcurrent",
     "maxImageBytes", "prompt", "retries", "retryDelayMs", "timeoutMs",
   ]);
 
@@ -555,4 +604,360 @@ test("识图历史展示层：短 id、图片名与数值格式化", async () =>
   assert.equal(t.HISTORY_ROWS, 20);
   assert.equal(t.HISTORY_ROUTE, "api/auto-vision-bridge.history");
   assert.equal(t.HISTORY_PANEL_ID, "auto-vision-bridge-history");
+});
+
+
+/**
+ * 把 React 元素树摊平成节点数组，方便断言某个 type 的 props。
+ * 只处理测试里用到的 jsx/jsxs 结果形态。
+ */
+function collectNodes(tree, out = []) {
+  if (Array.isArray(tree)) {
+    for (const item of tree) collectNodes(item, out);
+    return out;
+  }
+  if (!tree || typeof tree !== "object") return out;
+  out.push(tree);
+  collectNodes(tree.props?.children, out);
+  return out;
+}
+
+test("设置节的每个渲染字段都在 SettingsFormModel 注册列表里（宿主 spec() 对未知字段抛错）", async () => {
+  const { exports, models } = await loadClient();
+  const { ctx, registrations } = settingsContext();
+  exports.apply(ctx);
+  const model = models[0];
+
+  // 先证明 mock 与宿主同构：未注册字段必须抛，否则本用例就是空转。
+  assert.throws(() => model.field("historyRetentionDaysX"), /plugin card has no field/);
+  // P1 回归：historyRetentionDays 之前只在渲染列表里、没进注册列表，
+  // 宿主 spec() 一抛整个设置节就崩，编辑一次后再也保存不了。
+  assert.equal(model.fields.some((item) => item.field === "historyRetentionDays"), true);
+
+  const state = registrations[0].inject().hooks.autoVision.getSnapshot();
+  // projection() 已经把所有注册字段都读了一遍；能走到这里说明没有漏注册。
+  assert.equal(typeof state.historyRetentionDays?.text, "string");
+
+  const tree = registrations[0].component({ ...registrations[0].inject(), useAutoVision: (select) => select(state) });
+  const registered = new Set(model.fields.map((item) => item.field));
+  const rendered = collectNodes(tree)
+    .filter((node) => node.type?.name === "SettingsValueField")
+    .map((node) => node.props.id);
+  assert.equal(rendered.length, 8);
+  for (const id of rendered) {
+    // valueField 的 id 形如 auto-vision-timeoutMs，回推字段名后必须已注册。
+    const field = String(id).replace(/^auto-vision-/, "");
+    assert.equal(registered.has(field), true, `渲染字段 ${field} 未注册，宿主会抛 plugin card has no field`);
+  }
+});
+
+test("样式只用宿主真实存在的设计 token", async () => {
+  const code = await readFile(new URL("../client.js", import.meta.url), "utf8");
+  // 这三个 token 在宿主（dsh-client-ui-theme / dsh-web-frontend）任何 CSS 里都不存在：
+  // 引用它们等于背景透明、焦点环完全消失。
+  for (const dead of [
+    "var(--dsw-alias-background-primary",
+    "var(--dsw-alias-background-secondary",
+    "var(--dsw-alias-focus"
+  ]) {
+    assert.equal(code.includes(dead), false, `${dead}) 用的 token 未在宿主 CSS 中定义`);
+  }
+  // 真实存在且带 fallback 的替身。
+  assert.ok(code.includes("var(--dsw-alias-bg-layer-1,"));
+  assert.ok(code.includes("var(--dsw-alias-bg-layer-2,"));
+  assert.ok(code.includes("var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))"));
+  // 旧的 :focus 简写没有走 focus-visible，鼠标点击也会留下焦点环。
+  assert.equal(code.includes(".avb-prompt-input:focus{"), false);
+});
+
+test("模型池的优先级与并发上限数字框有唯一可访问名", async () => {
+  const { exports } = await loadClient();
+  const state = {
+    writable: true,
+    saving: false,
+    entries: [
+      { provider: "c2a", model: "vision", priority: 1, maxConcurrent: 2 },
+      { provider: "c2a", model: "paid", priority: 3, maxConcurrent: 1 },
+    ],
+    catalogGroups: [],
+    catalogStatus: "idle",
+    catalogFailure: "",
+  };
+  const tree = exports.__test.PoolEditor({
+    useAutoVision: (select) => select(state),
+    addEntry() {},
+    removeEntry() {},
+    editEntry() {},
+    loadCatalog() {},
+    clearPool() {},
+  });
+  const nodes = collectNodes(tree);
+  const inputs = nodes.filter((node) => node.type === "input");
+  // 两个条目 × 两个数字框。
+  assert.equal(inputs.length, 4);
+
+  const labelled = new Set(nodes.filter((node) => node.type === "label").map((node) => node.props.htmlFor));
+  const ids = inputs.map((node) => node.props.id);
+  assert.equal(new Set(ids).size, 4, "数字框 id 必须唯一，否则 label 会指错条目");
+  for (const node of inputs) {
+    assert.equal(typeof node.props.id, "string");
+    assert.ok(node.props.id.includes("-"), "id 必须带字段名与条目序号");
+    assert.equal(labelled.has(node.props.id), true, `${node.props.id} 没有对应的 label`);
+  }
+  // 序号跟着条目走，池里多条目时不会串。
+  assert.deepEqual(ids, [
+    "avb-pool-priority-0",
+    "avb-pool-limit-0",
+    "avb-pool-priority-1",
+    "avb-pool-limit-1",
+  ]);
+});
+
+test("识图历史展示层：无耗时样本显示「—」，保留 0 天显示「永久保留」", async () => {
+  const { exports } = await loadClient();
+  const t = exports.__test;
+
+  // 后端没有样本时给 null；Number(null) 是 0，旧实现会显示成「0 ms」。
+  assert.equal(t.formatDuration(null), "—");
+  assert.equal(t.formatDuration(undefined), "—");
+  assert.equal(t.formatDuration(0), "0 ms");
+
+  assert.equal(t.retentionText({ retentionDays: 0 }), "每张图一条记录，永久保留");
+  assert.equal(t.retentionText({ retentionDays: 7 }), "每张图一条记录，保留 7 天");
+  assert.equal(t.retentionText({}), "每张图一条记录，保留若干天");
+  assert.equal(t.retentionText(null), "每张图一条记录，保留若干天");
+
+  assert.equal(t.HISTORY_TIMEOUT_MS, 15000);
+  assert.equal(t.HISTORY_POLL_MS, 30000);
+  assert.equal(t.formatClock(0), "—");
+  assert.equal(t.formatClock(new Date(2024, 0, 2, 3, 4, 5).getTime()), "03:04:05");
+});
+
+test("识图历史首帧是「读取中」而不是「暂无识图记录」", async () => {
+  const { exports } = await loadClient();
+  const source = exports.__test.createHistorySource({ timeoutMs: 50 });
+  // 浏览器首帧：还没发起请求，但也不能先报空表。
+  const first = source.getSnapshot();
+  assert.equal(first.snapshot, null);
+  assert.equal(first.error, null);
+  assert.equal(first.loading, true);
+  assert.equal(first.updatedAt, 0);
+  source.dispose();
+});
+
+test("识图历史取数超时置错误态并解锁重试，旧的那轮结果被丢弃", async () => {
+  const pending = [];
+  const makeFetch = () => (url, options) => new Promise((resolve, reject) => {
+    const signal = options?.signal;
+    const entry = { url, signal, resolve, reject };
+    pending.push(entry);
+    if (signal?.aborted) {
+      const error = new Error("aborted");
+      error.name = "AbortError";
+      reject(error);
+      return;
+    }
+    signal?.addEventListener?.("abort", () => {
+      const error = new Error("aborted");
+      error.name = "AbortError";
+      reject(error);
+    });
+  });
+
+  const { exports } = await loadClient({ fetch: makeFetch(), AbortController });
+  const source = exports.__test.createHistorySource({ timeoutMs: 10 });
+
+  source.load();
+  assert.equal(source.getSnapshot().loading, true);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  const timedOut = source.getSnapshot();
+  assert.equal(timedOut.loading, false, "超时后必须解锁刷新按钮");
+  assert.equal(timedOut.snapshot, null);
+  assert.match(timedOut.error, /超时/, "超时必须落到错误态，不能静默留着读取中");
+
+  // 超时后可以再来一轮：这是「解锁」的实际含义。
+  pending.length = 0;
+  source.load();
+  assert.equal(source.getSnapshot().loading, true);
+  pending[0].resolve({ ok: true, json: async () => ({ summary: { total: 1 }, records: [] }) });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const recovered = source.getSnapshot();
+  assert.equal(recovered.error, null);
+  assert.equal(recovered.loading, false);
+  assert.equal(recovered.snapshot.summary.total, 1);
+  assert.ok(recovered.updatedAt > 0, "成功一轮要记下更新时刻");
+
+  // 上一轮晚到的结果不能再覆盖新数据。
+  source.load();
+  const stale = pending.at(-1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  source.load();
+  const fresh = pending.at(-1);
+  fresh.resolve({ ok: true, json: async () => ({ summary: { total: 9 }, records: [] }) });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  stale.resolve({ ok: true, json: async () => ({ summary: { total: 2 }, records: [] }) });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(source.getSnapshot().snapshot.summary.total, 9, "作废的那轮结果必须被丢弃");
+  source.dispose();
+});
+
+test("识图历史页面：刷新按钮、更新时刻与截断提示", async () => {
+  const { exports } = await loadClient();
+  const records = Array.from({ length: 25 }, (_, index) => ({
+    time: 1700000000000 + index,
+    sessionId: "session-abcdef12-0000",
+    provider: "c2a",
+    model: "vision",
+    ok: true,
+    durationMs: 10
+  }));
+  const state = {
+    snapshot: {
+      summary: { total: 25, successRate: 1, failed: 0, avgDurationMs: null, cacheRate: 0, models: [] },
+      records,
+      retentionDays: 0
+    },
+    error: null,
+    loading: false,
+    updatedAt: new Date(2024, 0, 2, 3, 4, 5).getTime()
+  };
+  let refreshed = 0;
+  const tree = exports.__test.HistoryPage({
+    useHistory: () => state,
+    refresh: () => { refreshed += 1; }
+  });
+  const nodes = collectNodes(tree);
+
+  const refreshButton = nodes.find((node) => node.type === "button" && node.props["data-avbhist-refresh"] === true);
+  assert.ok(refreshButton, "标题行必须有刷新按钮");
+  assert.equal(refreshButton.props.disabled, false);
+  refreshButton.props.onClick();
+  assert.equal(refreshed, 1);
+
+  const stamp = nodes.find((node) => String(node.props?.className).includes("avbhist-stamp"));
+  assert.equal(stamp.props.children, "更新于 03:04:05");
+  // 保留 0 天不能显示成「保留 0 天」。
+  assert.equal(nodes.find((node) => String(node.props?.className).includes("avbhist-desc")).props.children,
+    "每张图一条记录，永久保留");
+
+  // 默认只渲染 20 行明细，并在下方说清被截断。
+  const table = nodes.find((node) => node.type?.name === "HistoryTable");
+  assert.equal(table.props.rows.length, 20);
+  const count = nodes.find((node) => String(node.props?.className).includes("avbhist-rowsCount"));
+  assert.equal(count.props.children, "仅显示最近 20 条 / 共 25 条");
+  const showAll = nodes.find((node) => node.type === "button" && node.props["data-avbhist-showall"] === "true");
+  assert.ok(showAll, "被截断时必须提供「显示全部」");
+  assert.equal(showAll.props.children, "显示全部");
+  // 没有耗时样本时不能显示「0 ms」。
+  assert.equal(nodes.filter((node) => node.props?.label === "平均耗时")[0].props.value, "—");
+});
+
+test("识图历史页面卸载时清掉 30 秒轮询定时器", async () => {
+  const intervals = [];
+  const cleared = [];
+  const effects = [];
+  const { exports } = await loadClient({
+    setInterval(handler, ms) {
+      const handle = { handler, ms };
+      intervals.push(handle);
+      return handle;
+    },
+    clearInterval(handle) { cleared.push(handle); },
+    // 取数挂在 pending 上即可：本用例只关心轮询与清理。
+    fetch: () => new Promise(() => {}),
+    AbortController,
+    reactHooks: {
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useEffect(fn) { effects.push(fn()); }
+    }
+  });
+  const { ctx, registrations } = settingsContext();
+  exports.apply(ctx);
+
+  const history = registrations.find((item) => item.name === "main");
+  const useHistory = history.inject().useHistory;
+  const state = useHistory();
+  assert.equal(state.loading, true, "首帧应处于读取中");
+
+  assert.equal(intervals.length, 1, "页面挂载后只挂一个轮询定时器");
+  assert.equal(intervals[0].ms, 30000);
+
+  // 卸载：定时器必须被清掉，同时在途请求也要作废。
+  effects[0]();
+  assert.deepEqual(cleared, [intervals[0]], "卸载必须清掉自己的轮询定时器");
+});
+
+
+test("已脱离文档的文本节点不写入，交给 React 自己收尾", async () => {
+  const marked = legacyMarked("隐藏");
+  // 流式输出时 text node 可能刚被 React 创建、还没挂进文档：
+  // 写它的 data 只会被下一次重渲染覆盖，还可能和 React 的内部状态打架。
+  const nodes = [{ data: `前文${marked}后文`, isConnected: false }];
+  const document = {
+    body: {},
+    createTreeWalker() {
+      let index = -1;
+      return {
+        currentNode: null,
+        nextNode() {
+          index += 1;
+          while (index < nodes.length && !nodes[index].data.includes(BRIDGE_START)) index += 1;
+          if (index >= nodes.length) return false;
+          this.currentNode = nodes[index];
+          return true;
+        },
+      };
+    },
+  };
+  const { exports } = await loadClient({ document, NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 } });
+  const { ctx } = settingsContext();
+  exports.apply(ctx);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(nodes[0].data, `前文${marked}后文`, "脱离文档的节点必须原样留着");
+  ctx.disposers.at(-1)();
+});
+
+
+test("模型目录读取挂死时超时置错误态并解锁刷新按钮", async () => {
+  const timers = [];
+  const { exports } = await loadClient({
+    setTimeout(callback, ms) {
+      const handle = { callback, ms, cleared: false };
+      timers.push(handle);
+      return handle;
+    },
+    clearTimeout(handle) { if (handle) handle.cleared = true; },
+  });
+  const { ctx, registrations } = settingsContext();
+  // 目录读取永不 resolve：旧实现会让 catalogStatus 永远停在 loading，
+  // 「刷新模型目录」按钮从此点不动。
+  ctx.remote.session.modelCatalog = () => new Promise(() => {});
+  exports.apply(ctx);
+
+  const face = registrations[0].inject();
+  assert.equal(face.hooks.autoVision.getSnapshot().catalogStatus, "loading");
+  // 重复 inject 不应再发一次请求：判重入看在途标记。
+  registrations[0].inject();
+
+  const timer = timers.find((item) => item.ms === 15000 && !item.cleared);
+  assert.ok(timer, "目录读取必须挂 15 秒兜底定时器");
+  timer.callback();
+
+  const timedOut = face.hooks.autoVision.getSnapshot();
+  assert.equal(timedOut.catalogStatus, "error", "超时必须落到错误态，否则按钮永久禁用");
+  assert.match(timedOut.catalogFailure, /超时/);
+
+  // 超时后允许重试：在途标记已清空。
+  ctx.remote.session.modelCatalog = async () => ({
+    ok: true,
+    value: { groups: [{ id: "c2a", name: "c2a", models: [{ id: "vision", name: "vision", inputModalities: ["image"] }] }], failures: [] },
+  });
+  face.loadCatalog();
+  assert.equal(face.hooks.autoVision.getSnapshot().catalogStatus, "loading");
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const recovered = face.hooks.autoVision.getSnapshot();
+  assert.equal(recovered.catalogStatus, "ready");
+  assert.equal(recovered.catalogGroups.length, 1);
 });

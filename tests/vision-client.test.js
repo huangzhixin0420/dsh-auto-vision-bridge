@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { admitImage, extractText, retryLimitOf, VisionClient } from "../lib/vision-client.js";
+import { admitImage, extractText, looksBlind, retryLimitOf, safeErrorMessage, VisionClient } from "../lib/vision-client.js";
 import { fakeAttachments, fakeLlm, imageOf, testConfig } from "./helpers.js";
 
 /** 带 llm 通道的测试上下文。 */
@@ -159,10 +159,174 @@ test("识别：模型回「我看不到图片」判定为空转，不算成功",
 });
 
 test("looksBlind：正常转写不误判，空回复与固定句式判空转", async () => {
-  const { looksBlind } = await import("../lib/vision-client.js");
   assert.equal(looksBlind(""), true);
   assert.equal(looksBlind("我看不到图片"), true);
   assert.equal(looksBlind("Image omitted, the model accepts text only."), true);
   const real = "这是一张统计页截图，标题是「子代理模型池 · 统计」，展示分配次数、模型请求、token 用量（未缓存输入/输出/缓存读/缓存写）、回退父路由、探测失败、路由分布、池占用与子代理会话明细。";
   assert.equal(looksBlind(real), false);
+});
+
+// ---- 终块失败：宿主把适配器异常归一成 finish，不能吞 ----
+//
+// LlmRuntime 在适配器抛错时补一个 `{type:"finish", reason:{kind:"error"|"aborted", failure}}`
+// 终块，此后流本身「正常」结束。旧实现只按 chunk 拼文本：全空时误报
+// 「空识别文本」，有半截文本时更糟 —— 把被截断的转写当成功返回。
+
+/** 按给定 chunk 序列回放的 llm：用来模拟宿主补发的终块。 */
+function scriptedLlm(script) {
+  const calls = [];
+  return {
+    calls,
+    async prepareCall(config) {
+      const index = calls.length;
+      calls.push({ provider: config.provider, model: config.model });
+      return { config, stream: (options) => script(index, options) };
+    },
+  };
+}
+
+/** 带 scriptedLlm 的测试上下文。 */
+function scriptingHarness(script, overrides = {}) {
+  const attachments = fakeAttachments();
+  const llm = scriptedLlm(script);
+  const ctx = { attachments, llm, get(name) { return this[name]; } };
+  const config = testConfig({ pool: [{ provider: "c2a", model: "vision", maxConcurrent: 2 }], ...overrides });
+  const client = new VisionClient(() => config, { ctx, llm });
+  return { ctx, llm, client, config, attachments };
+}
+
+/** 把一组 chunk 原样回放成流。 */
+async function* replay(chunks) {
+  for (const chunk of chunks) yield chunk;
+}
+
+/** 终块失败时抛的应是宿主的真实原因，而不是「空识别文本」。 */
+test("终块 finish(error) 抛真实失败原因", async () => {
+  const h = scriptingHarness(() => replay([
+    { type: "finish", reason: { kind: "error", failure: { message: "上游 502 Bad Gateway", code: "bad_gateway", status: 502 } } },
+  ]));
+  const image = imageOf("像素", "sha256:finish-error");
+  const attachmentRef = await admitImage(h.ctx, image);
+  await assert.rejects(
+    () => h.client.recognize({ ...image, attachmentRef }),
+    (error) => {
+      assert.match(error.message, /502 Bad Gateway/);
+      assert.doesNotMatch(error.message, /空识别文本/);
+      return true;
+    },
+  );
+  assert.equal(h.llm.calls.length, 1);
+});
+
+test("已有半截文本时终块 finish(error) 仍抛错，不把截断结果当成功", async () => {
+  const h = scriptingHarness(() => replay([
+    { type: "text-delta", index: 0, text: "截图：用量统计页，共 4" },
+    { type: "finish", reason: { kind: "error", failure: { message: "连接被上游重置" } } },
+  ]));
+  const image = imageOf("像素", "sha256:finish-error-partial");
+  const attachmentRef = await admitImage(h.ctx, image);
+  await assert.rejects(
+    () => h.client.recognizeWithReport({ ...image, attachmentRef }),
+    (error) => {
+      assert.match(error.message, /连接被上游重置/);
+      // 既有行为：失败时把最后一次派发的路由挂到 error 上。
+      assert.equal(error.dshVisionRoute?.provider, "c2a");
+      assert.equal(error.dshVisionRoute?.model, "vision");
+      return true;
+    },
+  );
+});
+
+test("终块 finish(aborted) 抛出的错误可辨识为取消，且不计熔断失败", async () => {
+  const h = scriptingHarness(() => replay([
+    { type: "text-delta", index: 0, text: "半截" },
+    { type: "finish", reason: { kind: "aborted", failure: { message: "请求被中止", code: "aborted" } } },
+  ]));
+  const image = imageOf("像素", "sha256:finish-aborted");
+  const attachmentRef = await admitImage(h.ctx, image);
+  await assert.rejects(
+    () => h.client.recognize({ ...image, attachmentRef }),
+    (error) => {
+      // 外部 signal 没动，靠终块标记分辨这次中止不是模型失败。
+      assert.match(error.message, /请求被中止/);
+      assert.equal(error.dshVisionAborted, true);
+      return true;
+    },
+  );
+  assert.equal(h.client.breaker.states.size, 0);
+});
+
+test("请求被取消时不增加熔断失败计数", async () => {
+  const controller = new AbortController();
+  let notifyStreaming;
+  const streaming = new Promise((resolve) => { notifyStreaming = resolve; });
+  const h = scriptingHarness((index, options) => (async function* () {
+    yield { type: "text-delta", index: 0, text: "半截" };
+    notifyStreaming();
+    // 收到外部取消后，host 侧的 signal 被转发下来，流以异常结束。
+    await new Promise((resolve, reject) => {
+      if (options.signal.aborted) return reject(new Error("aborted"));
+      options.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    });
+  })());
+  const image = imageOf("像素", "sha256:abort");
+  const attachmentRef = await admitImage(h.ctx, image);
+  const pending = h.client.recognize({ ...image, attachmentRef }, undefined, controller.signal);
+  await streaming;
+  controller.abort();
+  await assert.rejects(pending, (error) => {
+    assert.equal(controller.signal.aborted, true);
+    assert.ok(error, "取消要抛错，不能当成功");
+    return true;
+  });
+  // 取消不是模型失败：用户取消几次就替模型攒几次失败，会把好模型熔断掉。
+  assert.equal(h.client.breaker.states.size, 0);
+});
+
+test("退避等待期间取消不额外记熔断失败", async () => {
+  const controller = new AbortController();
+  const h = scriptingHarness((index) => (async function* () {
+    if (index === 0) throw new Error("429 Too Many Requests");
+    yield { type: "text-delta", text: "不该到这里" };
+  })(), { retries: 1, retryDelayMs: 300 });
+  const image = imageOf("像素", "sha256:abort-sleep");
+  const attachmentRef = await admitImage(h.ctx, image);
+  const pending = h.client.recognize({ ...image, attachmentRef }, undefined, controller.signal);
+  // 等第一次真实失败记账完成，再在退避里取消。
+  for (let i = 0; i < 100 && h.client.breaker.states.size === 0; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  controller.abort();
+  await assert.rejects(pending, /取消/);
+  // 只认唯一一条状态，不猜路由键的拼法：池条目键属于调度器内部实现。
+  const states = [...h.client.breaker.states.values()];
+  assert.equal(states.length, 1, "只该记第一次真实失败");
+  assert.equal(states[0].failures, 1, "取消不该额外累加失败计数");
+});
+
+// ---- 空转判定的边界 ----
+//
+// 实测误判：模型收到了图、只是看不清，旧 pattern 也判成「没收到图」，
+// 触发无谓重试并替这条路由累加熔断计数。
+
+test("looksBlind：内容质量表述不算「没收到图」", () => {
+  assert.equal(looksBlind("无法识别图中的文字，图像过于模糊。"), false);
+  assert.equal(looksBlind("图像分辨率太低，看不清，无法识别其中的文字。"), false);
+  assert.equal(looksBlind("图片被省略了，我看不到图片。"), true);
+});
+
+test("safeErrorMessage：查询串里的凭据统一抹除", () => {
+  const message = safeErrorMessage(
+    new Error("GET https://api.example.com/v1/chat?model=x&token=sk-live-123&api_key=abc failed"),
+    {},
+  );
+  assert.doesNotMatch(message, /sk-live-123/);
+  assert.doesNotMatch(message, /api_key=abc/);
+  assert.match(message, /token=\*\*\*/);
+  assert.match(message, /api_key=\*\*\*/);
+  assert.match(message, /model=x/);
+  // 旧配置里显式传的明文密钥仍然抹掉（现有 ConfigBase 已无这两个字段）。
+  const legacy = safeErrorMessage(new Error("key sk-legacy leaked"), { apiKey: "sk-legacy" });
+  assert.doesNotMatch(legacy, /sk-legacy/);
+  assert.match(legacy, /\[已隐藏\]/);
 });

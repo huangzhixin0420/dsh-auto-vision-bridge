@@ -40,7 +40,13 @@ function strictLlm(llm) {
  * 内部 provider 同时扮演两个角色：主模型（c2a/text）与视觉模型（c2a/vision），
  * 和真实部署一致 —— 转写走的是宿主的 llm 通道，不是另一条 HTTP 连接。
  */
-function harness({ providerBridge = {}, recognition = "图里是一只橘猫", recognitionError = null, history = null } = {}) {
+function harness({
+  providerBridge = { enabled: true },
+  omitProviderBridge = false,
+  recognition = "图里是一只橘猫",
+  recognitionError = null,
+  history = null,
+} = {}) {
   const seen = [];
   const reads = [];
   const recognitions = [];
@@ -80,7 +86,13 @@ function harness({ providerBridge = {}, recognition = "图里是一只橘猫", r
       return { text, provider: INNER_PROVIDER, model: VISION_MODEL, durationMs: 1, cached: false, attempt: 1 };
     },
   };
-  const getConfig = () => testConfig({ providerBridge });
+  // 缺省语义是「只有显式 true 才接管」，所以这里默认带上 enabled: true；
+  // omitProviderBridge 复现设置页把整块删掉后的形态：配置里连这个键都没有。
+  const getConfig = () => {
+    const config = testConfig();
+    if (!omitProviderBridge) config.providerBridge = providerBridge;
+    return config;
+  };
   const adapter = createVisionBridgeAdapter({
     ctx,
     llm,
@@ -175,6 +187,71 @@ test("同一 attachmentId 只转写一次：同轮重复引用与跨轮重复都
   assert.equal(h.recognitions.length, 1, "后续轮次仍是同一张图，应该直接命中缓存");
 });
 
+test("被取消的转写不会毒化缓存：同一张图在下一轮仍能重新转写", async () => {
+  const h = harness();
+  const shared = attachment("sha256:poison", "取消.png");
+  const messages = [imageMessage([{ type: "image", attachment: shared }])];
+  const controller = new AbortController();
+  controller.abort();
+  // 取消时 transcribe 会把错误原样抛出（不能用「转写失败」的降级语义吞掉），
+  // 这正是 rejected promise 的来源：它绝不能留在缓存里。
+  h.client.recognizeWithReport = async () => {
+    throw new Error("请求已取消");
+  };
+  await assert.rejects(async () => {
+    const call = await h.adapter.prepareCall(BRIDGE_PROVIDER, TEXT_MODEL, undefined);
+    for await (const _chunk of call.stream({
+      provider: BRIDGE_PROVIDER,
+      model: TEXT_MODEL,
+      messages,
+      signal: controller.signal,
+    })) {
+      // 本轮结果就是失败，chunk 内容无关紧要。
+    }
+  }, /请求已取消/);
+
+  // 缓存里若还留着那个 rejected promise，这里会直接失败而不会再调一次视觉模型。
+  h.client.recognizeWithReport = async (image) => {
+    h.recognitions.push({ attachmentId: image.attachmentId, ref: image.attachmentRef });
+    return { text: "取消后重新识别成功", provider: INNER_PROVIDER, model: VISION_MODEL, durationMs: 1, cached: false, attempt: 1 };
+  };
+  await streamOnce(h.adapter, messages);
+  assert.equal(h.recognitions.length, 1, "缓存键必须已被清掉，重新转写一次");
+  const text = h.seen.at(-1).messages[0].content.map((block) => block.text ?? "").join("\n");
+  assert.match(text, /取消后重新识别成功/);
+});
+
+test("单条消息里的多张图并发转写，块顺序与 non-image 块位置保持不变", async () => {
+  let inflight = 0;
+  let peak = 0;
+  const h = harness({
+    recognition: async (image) => {
+      inflight += 1;
+      peak = Math.max(peak, inflight);
+      // 串行时前一张转写完才轮到下一张，峰值只会是 1；并发才能到 2。
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inflight -= 1;
+      return `识别结果 ${image.attachmentId}`;
+    },
+  });
+  const messages = [imageMessage([
+    { type: "text", text: "开头" },
+    { type: "image", attachment: attachment("sha256:multi1", "图一.png") },
+    { type: "text", text: "中间" },
+    { type: "image", attachment: attachment("sha256:multi2", "图二.png") },
+  ])];
+
+  await streamOnce(h.adapter, messages);
+
+  assert.equal(peak, 2, "两张图应该并发转写，而不是一张接一张排队");
+  const content = h.seen[0].messages[0].content;
+  assert.equal(content.length, 4, "块数量与位置都不能变");
+  assert.equal(content[0].text, "开头");
+  assert.equal(content[2].text, "中间");
+  assert.match(content[1].text, /sha256:multi1/, "第一张图回填到自己的位置");
+  assert.match(content[3].text, /sha256:multi2/, "第二张图回填到自己的位置");
+});
+
 test("没有图片的消息原样透传，完全不碰视觉模型", async () => {
   const h = harness();
   const messages = [imageMessage([{ type: "text", text: "纯文本" }])];
@@ -197,6 +274,27 @@ test("显式 enabled: false 时完全透传，既不转写也不声明 image", a
 
   await streamOnce(h.adapter, messages);
   assert.equal(h.recognitions.length, 0);
+  assert.strictEqual(h.seen[0].messages, messages);
+});
+
+test("配置里没有 providerBridge 块时按缺省＝关闭处理：完全透传", async () => {
+  const h = harness({ omitProviderBridge: true });
+  const messages = [imageMessage([{ type: "image", attachment: attachment("sha256:missing") }])];
+
+  const info = await h.adapter.resolveModel(BRIDGE_PROVIDER, TEXT_MODEL);
+  assert.deepEqual(info.inputModalities, ["text"], "缺省关闭时不声明 image，让宿主自己投影");
+
+  await streamOnce(h.adapter, messages);
+  assert.equal(h.recognitions.length, 0, "缺省关闭时不该调视觉模型");
+  assert.strictEqual(h.seen[0].messages, messages, "缺省关闭时消息原样透传");
+});
+
+test("providerBridge 块存在但没写 enabled 时同样按关闭处理", async () => {
+  const h = harness({ providerBridge: {} });
+  const messages = [imageMessage([{ type: "image", attachment: attachment("sha256:no-flag") }])];
+
+  await streamOnce(h.adapter, messages);
+  assert.equal(h.recognitions.length, 0, "只有显式 true 才接管，空对象等于关闭");
   assert.strictEqual(h.seen[0].messages, messages);
 });
 
@@ -230,6 +328,41 @@ test("adapter 契约：providerInfo 对齐 id、listModels 改归属、重试策
   assert.equal(h.adapter.providerRetryPolicy(BRIDGE_PROVIDER), undefined);
 });
 
+test("adapter 契约：图片计费与投影必须存在，并转发给内层 provider", async () => {
+  const h = harness();
+  const image = { width: 800, height: 600, bytes: 4096 };
+  // 宿主 token meter / spill-policy 会无条件调用这两个方法，缺了直接 TypeError。
+  assert.equal(typeof h.adapter.imageRequestPricing, "function");
+  assert.equal(typeof h.adapter.imageRequestTarget, "function");
+  // 内层没提供能力时返回 undefined（宿主用中性估算），且不能抛。
+  assert.equal(h.adapter.imageRequestPricing(BRIDGE_PROVIDER, TEXT_MODEL), undefined);
+  assert.equal(h.adapter.imageRequestTarget(BRIDGE_PROVIDER, TEXT_MODEL, image), undefined);
+
+  const calls = [];
+  const pricing = { inputPerImage: 900 };
+  const target = { width: 400, height: 300, maxBytes: 2048 };
+  h.llm.imageRequestPricing = (provider, model) => {
+    calls.push(["pricing", provider, model]);
+    return pricing;
+  };
+  h.llm.imageRequestTarget = (provider, model, received) => {
+    calls.push(["target", provider, model, received]);
+    return target;
+  };
+  assert.strictEqual(h.adapter.imageRequestPricing(BRIDGE_PROVIDER, TEXT_MODEL), pricing);
+  assert.strictEqual(h.adapter.imageRequestTarget(BRIDGE_PROVIDER, TEXT_MODEL, image), target);
+  assert.deepEqual(calls, [
+    ["pricing", INNER_PROVIDER, TEXT_MODEL],
+    ["target", INNER_PROVIDER, TEXT_MODEL, image],
+  ], "必须转发到内层 provider，而不是用包装 provider 去查");
+
+  // 内层抛「未知模型/无投影」时不能把整轮请求打断。
+  h.llm.imageRequestTarget = () => {
+    throw new Error("UNKNOWN_MODEL");
+  };
+  assert.equal(h.adapter.imageRequestTarget(BRIDGE_PROVIDER, TEXT_MODEL, image), undefined);
+});
+
 test("内层 provider 配成自己时给出可读报错，不会递归到栈溢出", async () => {
   const h = harness();
   const self = createVisionBridgeAdapter({
@@ -244,7 +377,9 @@ test("内层 provider 配成自己时给出可读报错，不会递归到栈溢�
 
 test("走真实 VisionClient 时整条链路仍然成立", async () => {
   const h = harness();
+  // 自己的 getConfig 不走 harness：缺省语义是关闭，这里必须显式打开才测得到链路。
   const config = testConfig({
+    providerBridge: { enabled: true },
     pool: [{ provider: INNER_PROVIDER, model: VISION_MODEL, maxConcurrent: 1 }],
   });
   const client = new VisionClient(() => config, { ctx: h.ctx, llm: h.llm });

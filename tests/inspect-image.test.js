@@ -1,10 +1,12 @@
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtempSync, rmSync } from "node:fs";
+import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInspectImageTool, INSPECT_IMAGE_DESCRIPTION } from "../lib/inspect-image.js";
-import { loadLocalImage } from "../lib/image-source.js";
+import { loadLocalImage, loadRemoteImage, setDnsLookup } from "../lib/image-source.js";
 import { bridgeMessages } from "../lib/bridge.js";
 import { VisionClient } from "../lib/vision-client.js";
 import { fakeAttachments, fakeLlm, identityDefineTool, testConfig, transcriptionOf } from "./helpers.js";
@@ -13,12 +15,26 @@ const tempDir = fileURLToPath(new URL("./.tmp/", import.meta.url));
 const imagePath = join(tempDir, "tiny.png");
 const bytes = Buffer.from("fake-png-for-transport-test");
 
+/**
+ * HOME 沙箱：attachmentId 不在会话里时，插件会回落到全局附件库
+ * （${homedir()}/.dsh/attachments/v1/objects）。不隔离就会读到本机真实附件，
+ * 「会话里没有就该报未找到」那条断言就成了看运气。
+ */
+let homeSandbox;
+let originalHome;
+
 before(async () => {
+  originalHome = process.env.HOME;
+  homeSandbox = mkdtempSync(join(tmpdir(), "avb-inspect-image-home-"));
+  process.env.HOME = homeSandbox;
   await mkdir(tempDir, { recursive: true });
   await writeFile(imagePath, bytes);
 });
 
 after(async () => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  if (homeSandbox) rmSync(homeSandbox, { recursive: true, force: true });
   await rm(tempDir, { recursive: true, force: true });
 });
 
@@ -98,15 +114,22 @@ test("inspect_image 下载 http(s) URL，且不向图片主机泄露任何凭据
       return new Response(bytes, { status: 200, headers: { "Content-Type": "image/png" } });
     },
   });
-  const result = await tool.execute({ path: "https://images.example/a.png" }, {});
-  assert.equal(result.length, 1);
-  assert.equal(result[0].ok, true);
-  assert.equal(result[0].text, "视觉结果");
-  assert.equal(result[0].id, "https://images.example/a.png");
-  assert.equal(fetched.length, 1);
-  assert.equal(fetched[0].url, "https://images.example/a.png");
-  assert.equal(fetched[0].options.headers, undefined);
-  assert.equal(h.llm.calls.length, 1);
+  // SSRF 校验会真查 DNS，单测不能依赖网络解析结果：注入一个公网地址。
+  const restoreDns = setDnsLookup(async () => [{ address: "93.184.216.34", family: 4 }]);
+  try {
+    const result = await tool.execute({ path: "https://images.example/a.png" }, {});
+    assert.equal(result.length, 1);
+    assert.equal(result[0].ok, true);
+    assert.equal(result[0].text, "视觉结果");
+    assert.equal(result[0].id, "https://images.example/a.png");
+    assert.equal(fetched.length, 1);
+    assert.equal(fetched[0].url, "https://images.example/a.png");
+    assert.equal(fetched[0].options.headers, undefined);
+    assert.equal(fetched[0].options.redirect, "manual", "重定向必须手动跟，默认跟跳会绕过内网校验");
+    assert.equal(h.llm.calls.length, 1);
+  } finally {
+    restoreDns();
+  }
 });
 
 test("自动桥接与 inspect_image 共用内容缓存，同图同提示不重复请求", async () => {
@@ -381,4 +404,200 @@ test("inspect_image 的 items 里没写 question 时回落到顶层 question，�
   const joined = prompts.join("\n");
   assert.match(joined, /TOP_LEVEL_FALLBACK/, "没写 question 的那条回落到顶层");
   assert.match(joined, /OWN_QUESTION/, "写了自己的问题的那条用自己的");
+});
+
+// ---- 远程下载的安全边界：SSRF、流式大小上限、超时校验、错误脱敏 ----
+
+/** 假的公网解析：单测不联网，也不受本机 DNS/hosts 影响。 */
+const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
+
+test("内网地址与「域名解析到内网」都在联网前被拒", async () => {
+  const config = testConfig();
+  let fetches = 0;
+  const fetchImpl = async () => {
+    fetches += 1;
+    return new Response(bytes, { status: 200, headers: { "Content-Type": "image/png" } });
+  };
+  // IP 字面量：各类内网/回环/链路本地/保留段，以及 IPv4 映射的 IPv6。
+  for (const target of [
+    "http://127.0.0.1/a.png",
+    "http://10.1.2.3/a.png",
+    "http://172.16.0.1/a.png",
+    "http://192.168.1.1/a.png",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://0.0.0.0/a.png",
+    "http://[::1]/a.png",
+    "http://[::ffff:127.0.0.1]/a.png",
+  ]) {
+    await assert.rejects(loadRemoteImage(target, config, undefined, fetchImpl), /拒绝访问内网地址/, target);
+  }
+  // 域名：DNS 解析到内网同样拒绝。多 A 记录里只要混一个内网就整条拒绝。
+  await assert.rejects(
+    loadRemoteImage("http://images.example/a.png", config, undefined, fetchImpl, async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "10.0.0.7", family: 4 },
+    ]),
+    /拒绝访问内网地址/,
+  );
+  // IPv6：唯一本地地址、链路本地地址、回环地址同样拒绝。
+  for (const address of ["fc00::1", "fd12::34", "fe80::1", "::1"]) {
+    await assert.rejects(
+      loadRemoteImage("http://images.example/a.png", config, undefined, fetchImpl, async () => [{ address, family: 6 }]),
+      /拒绝访问内网地址/,
+      address,
+    );
+  }
+  assert.equal(fetches, 0, "拒绝必须发生在联网前");
+});
+
+test("重定向每一跳都重新校验，跳到内网时不再联网", async () => {
+  const targets = [];
+  const fetchImpl = async (url) => {
+    targets.push(url.href);
+    return new Response(null, {
+      status: 302,
+      headers: { location: "http://169.254.169.254/latest/meta-data/iam/" },
+    });
+  };
+  await assert.rejects(
+    loadRemoteImage("https://pub.example/a.png", testConfig(), undefined, fetchImpl, publicDns),
+    /拒绝访问内网地址/,
+  );
+  assert.deepEqual(targets, ["https://pub.example/a.png"], "只请求第一跳，落到内网的那跳不再联网");
+});
+
+test("重定向最多跟 3 跳，超过即失败", async () => {
+  let hops = 0;
+  const fetchImpl = async () => {
+    hops += 1;
+    return new Response(null, { status: 302, headers: { location: "/next.png" } });
+  };
+  await assert.rejects(
+    loadRemoteImage("https://pub.example/a.png", testConfig(), undefined, fetchImpl, publicDns),
+    /重定向次数过多（最多 3 跳）/,
+  );
+  assert.equal(hops, 4, "3 次跟跳之外的那次响应仍会读到，然后拒绝");
+});
+
+test("无 content-length 的超大响应在越界时中断下载", async () => {
+  const config = testConfig({ maxImageBytes: 4096 });
+  let pulled = 0;
+  let canceled = false;
+  const stream = new ReadableStream({
+    pull(controller) {
+      pulled += 1;
+      controller.enqueue(new Uint8Array(2048));
+    },
+    cancel() { canceled = true; },
+  });
+  const fetchImpl = async () => new Response(stream, {
+    status: 200,
+    headers: { "Content-Type": "image/png" },
+  });
+  await assert.rejects(
+    loadRemoteImage("https://pub.example/big.png", config, undefined, fetchImpl, publicDns),
+    /超过大小上限/,
+  );
+  assert.equal(canceled, true, "越界后必须 cancel 掉响应流");
+  // 这条流是无界的：真要继续读就永远读不完，块数停在个位数即证明越界就停了。
+  assert.ok(pulled < 10, `越界后应立即停，实际拉了 ${pulled} 块`);
+});
+
+test("content-length 声明超限时前置拒绝，不读响应体", async () => {
+  let reads = 0;
+  let canceled = false;
+  const stream = new ReadableStream({
+    pull(controller) { reads += 1; controller.enqueue(new Uint8Array(2048)); },
+    cancel() { canceled = true; },
+  });
+  const fetchImpl = async () => new Response(stream, {
+    status: 200,
+    headers: { "Content-Type": "image/png", "Content-Length": "999999" },
+  });
+  await assert.rejects(
+    loadRemoteImage("https://pub.example/big.png", testConfig({ maxImageBytes: 4096 }), undefined, fetchImpl, publicDns),
+    /超过大小上限/,
+  );
+  assert.equal(canceled, true, "声明超限时直接放弃响应体");
+  // 构造 Response 时底层流会预填一块，之后不再增长；真去读会一直读下去（流无界）。
+  assert.ok(reads <= 2, `声明已超限就不该再读响应体，实际拉了 ${reads} 块`);
+});
+
+test("timeoutMs 不是正数时直接报明确错误，不发起请求", async () => {
+  let fetches = 0;
+  const fetchImpl = async () => {
+    fetches += 1;
+    return new Response(bytes, { status: 200, headers: { "Content-Type": "image/png" } });
+  };
+  for (const timeoutMs of [0, -1, Number.NaN, "abc", undefined]) {
+    await assert.rejects(
+      loadRemoteImage("https://pub.example/a.png", testConfig({ timeoutMs }), undefined, fetchImpl, publicDns),
+      /timeoutMs 必须是正数/,
+      String(timeoutMs),
+    );
+  }
+  assert.equal(fetches, 0);
+});
+
+test("远程错误消息只保留 origin + pathname，签名 query 不进会话", async () => {
+  const signed = "https://pub.example/a/b.png?sig=SECRET_SIGNATURE&expires=1700000000";
+  const config = testConfig({ maxImageBytes: 4096 });
+  const cases = [
+    ["HTTP 500", async () => new Response("boom", { status: 500 }), /图片下载返回 HTTP 500：https:\/\/pub\.example\/a\/b\.png$/],
+    ["非图片响应", async () => new Response("hello", { status: 200, headers: { "Content-Type": "text/plain" } }), /远程响应不是图片：https:\/\/pub\.example\/a\/b\.png$/],
+    ["声明超限", async () => new Response(null, { status: 200, headers: { "Content-Type": "image/png", "Content-Length": "999999" } }), /超过大小上限：https:\/\/pub\.example\/a\/b\.png/],
+  ];
+  for (const [name, fetchImpl, pattern] of cases) {
+    await assert.rejects(async () => {
+      try {
+        await loadRemoteImage(signed, config, undefined, fetchImpl, publicDns);
+      } catch (error) {
+        assert.doesNotMatch(error.message, /SECRET_SIGNATURE/, `${name} 错误里不能带签名 query`);
+        assert.doesNotMatch(error.message, /\?/, `${name} 错误里不能带 query`);
+        throw error;
+      }
+    }, pattern, name);
+  }
+});
+
+test("成功下载的消息身份同样不带 query", async () => {
+  const image = await loadRemoteImage(
+    "https://pub.example/a/b.png?sig=SECRET_SIGNATURE",
+    testConfig(),
+    undefined,
+    async () => new Response(bytes, { status: 200, headers: { "Content-Type": "image/png" } }),
+    publicDns,
+  );
+  assert.equal(image.identity, "https://pub.example/a/b.png");
+  assert.deepEqual(image.data, bytes);
+});
+
+test("本地路径先解 symlink 再判定：指向目录/缺失都拒绝，指向文件正常读取", async () => {
+  const dir = join(tempDir, "symlinks");
+  await mkdir(dir, { recursive: true });
+  const linkToDir = join(dir, "dir.png");
+  await symlink(tempDir, linkToDir);
+  await assert.rejects(loadLocalImage(linkToDir, dir, testConfig()), /图片路径不是文件/);
+  const linkToFile = join(dir, "file.png");
+  await symlink(imagePath, linkToFile);
+  const image = await loadLocalImage(linkToFile, dir, testConfig());
+  assert.equal(image.identity, linkToFile);
+  assert.deepEqual(image.data, bytes);
+  await assert.rejects(loadLocalImage(join(dir, "missing.png"), dir, testConfig()), /图片不存在/);
+});
+
+test("inspect_image 对内网 URL 的拒绝落进结果，不抛崩整次调用", async () => {
+  const h = harness();
+  let fetches = 0;
+  const tool = createInspectImageTool(identityDefineTool, {
+    ctx: h.ctx,
+    client: h.client,
+    getConfig: () => h.config,
+    fetchImpl: async () => { fetches += 1; throw new Error("不应联网"); },
+  });
+  const result = await tool.execute({ path: "http://127.0.0.1/secret.png" }, {});
+  assert.equal(result.length, 1);
+  assert.equal(result[0].ok, false);
+  assert.match(result[0].error, /拒绝访问内网地址/);
+  assert.equal(fetches, 0);
 });

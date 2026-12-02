@@ -4,6 +4,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bridgeMessages } from "../lib/bridge.js";
+import { VisionHistory } from "../lib/history.js";
+import { createFileStore } from "../lib/history-store.js";
 import { createInspectImageTool } from "../lib/inspect-image.js";
 import { attachment, fakeAttachments, imageMessage, testConfig, transcriptionOf } from "./helpers.js";
 
@@ -188,4 +190,36 @@ test("旧客户端只有 recognize 时仍能识图，记账里没有模型信息
   assert.equal(history.records[0].provider, "");
   assert.equal(history.records[0].model, "");
   assert.equal(history.records[0].ok, true);
+});
+
+test("真实文件账本：识图返回不等磁盘，flush 后记录可读（fire-and-forget 兼容）", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "avb-history-bridge-"));
+  try {
+    const store = createFileStore({ dir });
+    const history = new VisionHistory({ store });
+    const ctx = fakeCtx();
+    const client = {
+      async recognizeWithReport() {
+        return { text: "识别正文", provider: "c2a", model: "vision", durationMs: 12, cached: false, attempt: 1 };
+      },
+    };
+    const image = { type: "image", attachment: attachment("sha256:flush") };
+    const result = await bridgeMessages([imageMessage([image])], {
+      ctx,
+      client,
+      getConfig: () => testConfig(),
+      history,
+      sessionId: "s-flush",
+    });
+    // 转写先返回；记账在后台串行链上，调用方没有被磁盘拖住。
+    assert.equal(result.changed, true);
+    await history.flush();
+    const records = await history.list();
+    assert.equal(records.length, 1);
+    assert.equal(records[0].sessionId, "s-flush");
+    assert.equal(records[0].model, "vision");
+    assert.equal(records[0].source, "bridge");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

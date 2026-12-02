@@ -156,8 +156,10 @@
         ".avb-toggle{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:12px;font-size:13px;line-height:20px}",
         ".avb-prompt{display:grid;gap:6px;margin-top:12px}.avb-prompt-label{font-size:13px;line-height:20px}",
         ".avb-prompt-hint{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}",
-        ".avb-prompt-input{box-sizing:border-box;width:100%;min-height:112px;resize:vertical;padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-background-primary);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;line-height:18px}",
-        ".avb-prompt-input:focus{outline:2px solid var(--dsw-alias-focus);outline-offset:1px}",
+        ".avb-prompt-input{box-sizing:border-box;width:100%;min-height:112px;resize:vertical;padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base,#fff));color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;line-height:18px}",
+        // 焦点环必须走宿主自带的 token：--dsw-alias-focus 在宿主任何 CSS 里都不存在，
+        // 旧写法在亮色主题下等于没有轮廓。宽度与颜色成对取自 ui-theme 的 focus.css。
+        ".avb-prompt-input:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px}",
         ".avb-pool{display:grid;gap:6px;margin-top:8px}",
         ".avb-poolHead{display:flex;align-items:center;justify-content:space-between;gap:8px}",
         ".avb-poolTitle{font-size:13px;line-height:20px}",
@@ -169,9 +171,9 @@
         ".avb-entryId{display:flex;align-items:baseline;gap:6px;min-width:0}",
         ".avb-entryProvider{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;white-space:nowrap}",
         ".avb-entryModel{color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
-        ".avb-input{border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-background-primary);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;line-height:18px;padding:2px 6px}",
+        ".avb-input{border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base,#fff));color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;line-height:18px;padding:2px 6px}",
         ".avb-num{width:64px;text-align:right}",
-        ".avb-btn{border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-background-secondary);color:var(--dsw-alias-label-primary);cursor:pointer;font-family:inherit;font-size:12px;line-height:18px;padding:3px 10px}",
+        ".avb-btn{border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base,#fff)));color:var(--dsw-alias-label-primary);cursor:pointer;font-family:inherit;font-size:12px;line-height:18px;padding:3px 10px}",
         ".avb-btn:disabled{opacity:.5;cursor:not-allowed}",
         ".avb-btnDanger{color:var(--dsw-alias-state-error-primary)}",
         ".avb-catalog{display:grid;gap:4px}",
@@ -184,6 +186,11 @@
         // 页面自己滚：DSH 主面板槽整条链是 overflow:hidden，document 也不滚。
         ".avbhist-page{display:flex;flex-direction:column;gap:16px;padding:20px 24px;min-width:0;flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior-y:contain}",
         ".avbhist-head{display:flex;flex-direction:column;gap:4px}",
+        ".avbhist-headRow{display:flex;align-items:center;justify-content:space-between;gap:12px}",
+        ".avbhist-ops{display:flex;align-items:center;gap:8px}",
+        ".avbhist-stamp{color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;font-variant-numeric:tabular-nums}",
+        ".avbhist-rowsHint{display:flex;align-items:center;gap:8px}",
+        ".avbhist-rowsCount{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}",
         ".avbhist-title{margin:0;font-size:14px;line-height:20px}",
         ".avbhist-desc{margin:0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}",
         // 统计块不铺满：等宽铺满整行是模板特征，这里按内容宽度靠左排。
@@ -218,6 +225,13 @@
         style.textContent = CSS;
         document.head.appendChild(style);
       }
+
+      /**
+       * 模型目录读取超时。
+       *
+       * 与识图历史取数同值：宿主侧任何一个取数都不该让 UI 永远停在「正在读取」。
+       */
+      var CATALOG_TIMEOUT_MS = 15000;
 
       var LABELS = {
         unavailable: "插件当前未运行，暂时无法配置。",
@@ -278,9 +292,8 @@
         return numeric;
       }
 
-      function AutoVisionController(scope, mirror, ctx) {
+      function AutoVisionController(scope, ctx) {
         this.scope = scope;
-        this.mirror = mirror;
         this.ctx = ctx;
         this.draft = undefined;
         this.saving = false;
@@ -288,6 +301,9 @@
         this.catalogGroups = [];
         this.catalogStatus = "idle";
         this.catalogFailure = "";
+        // 在途标记：判重入看它而不是 catalogStatus。目录读取挂死时状态会永远
+        // 停在 loading，「刷新模型目录」按钮就再也点不动了。
+        this.catalogToken = null;
         this.form = new primitives.SettingsFormModel(scope, [
           primitives.settingsTextField("prompt"),
           primitives.settingsNumberField("timeoutMs"),
@@ -296,7 +312,10 @@
           primitives.settingsNumberField("retryDelayMs"),
           primitives.settingsNumberField("maxConcurrent"),
           primitives.settingsNumberField("failureThreshold"),
-          primitives.settingsNumberField("cooldownMs")
+          primitives.settingsNumberField("cooldownMs"),
+          // 必须在注册列表里出现：宿主 SettingsFormModel.field() 对未注册的字段
+          // 直接抛 `plugin card has no field …`，一抛整节设置就渲染不出来。
+          primitives.settingsNumberField("historyRetentionDays")
         ], []);
         this.actions = this.form.actions();
         this.store = this.form.bind(function () { return this.projection(); }.bind(this));
@@ -390,13 +409,9 @@
         if (this.saving) return;
         var draft = this.beginDraft();
         if (index < 0 || index >= draft.length) return;
-        if (key === "maxConcurrent" || key === "priority") {
-          // 原样保留输入文本：数字框清空时若回落成旧值，用户接着输入会拼成
-          // "13" 这种错值。非法值留到保存时才按 1 回落。
-          draft[index][key] = String(value);
-        } else {
-          draft[index][key] = String(value);
-        }
+        // 一律原样保留输入文本：数字框清空时若回落成旧值，用户接着输入会拼成
+        // "13" 这种错值。非法值留到保存时才按 1 回落。
+        draft[index][key] = String(value);
         this.failed = false;
         this.store.set(this.projection());
       };
@@ -409,7 +424,7 @@
        */
       AutoVisionController.prototype.loadCatalog = function () {
         var self = this;
-        if (this.catalogStatus === "loading") return;
+        if (this.catalogToken !== null) return;
         // ctx.remote 是 cordis 服务代理，未 inject 时读属性会直接抛，必须先兜住。
         var remote;
         try {
@@ -424,8 +439,24 @@
           return;
         }
         this.catalogStatus = "loading";
+        this.catalogFailure = "";
+        var token = {};
+        this.catalogToken = token;
+        // modelCatalog() 不接受 signal，超时只能在状态层兜：否则一次挂死的
+        // 读取会让按钮永久禁用，用户连重试的机会都没有。
+        var timer = setTimeout(function () {
+          if (self.catalogToken !== token) return;
+          self.catalogToken = null;
+          self.catalogStatus = "error";
+          self.catalogFailure = "读取模型目录超时（"
+            + Math.round(CATALOG_TIMEOUT_MS / 1000) + " 秒），请点「刷新模型目录」重试。";
+          self.store.set(self.projection());
+        }, CATALOG_TIMEOUT_MS);
         this.store.set(this.projection());
         Promise.resolve(remote.session.modelCatalog()).then(function (response) {
+          if (self.catalogToken !== token) return;
+          clearTimeout(timer);
+          self.catalogToken = null;
           if (response && response.ok && response.value) {
             self.catalogGroups = response.value.groups || [];
             self.catalogStatus = "ready";
@@ -441,6 +472,9 @@
           }
           self.store.set(self.projection());
         }, function () {
+          if (self.catalogToken !== token) return;
+          clearTimeout(timer);
+          self.catalogToken = null;
           self.catalogStatus = "error";
           self.catalogFailure = "读取模型目录失败。";
           self.store.set(self.projection());
@@ -504,6 +538,7 @@
           maxConcurrent: this.form.field("maxConcurrent"),
           failureThreshold: this.form.field("failureThreshold"),
           cooldownMs: this.form.field("cooldownMs"),
+          historyRetentionDays: this.form.field("historyRetentionDays"),
           // 快照会被 store 深冻结；草稿数组本体交给它就再也写不进去。
           // 这里只交出拷贝，冻结的永远不是草稿自己。
           entries: (this.draft === undefined ? this.currentEntries() : this.beginDraft())
@@ -590,12 +625,6 @@
             self.failed = false;
             self.store.set(self.projection());
           },
-          resetPool: function () {
-            if (self.saving) return;
-            self.draft = [];
-            self.failed = false;
-            self.store.set(self.projection());
-          },
           save: () => { self.save(); },
           discard: () => { self.discard(); }
         });
@@ -671,8 +700,16 @@
                 jsx("div", {
                   className: "avb-entryNums",
                   children: [
-                    jsx("span", { className: "avb-poolHint", children: "优先级" }),
+                    // 两个数字框必须有可访问名：只靠旁边的 span 视觉文本，
+                    // 屏幕阅读器读到的是「spin button」而不是「优先级」。
+                    // id 带 index，池里多个条目才互不撞车。
+                    jsx("label", {
+                      className: "avb-poolHint",
+                      htmlFor: "avb-pool-priority-" + index,
+                      children: "优先级"
+                    }),
                     jsx("input", {
+                      id: "avb-pool-priority-" + index,
                       className: "avb-input avb-num",
                       type: "number",
                       min: 1,
@@ -682,8 +719,13 @@
                       "data-avb-pool-priority": index,
                       onChange: function (event) { props.editEntry(index, "priority", event.currentTarget.value); }
                     }),
-                    jsx("span", { className: "avb-poolHint", children: "并发上限" }),
+                    jsx("label", {
+                      className: "avb-poolHint",
+                      htmlFor: "avb-pool-limit-" + index,
+                      children: "并发上限"
+                    }),
                     jsx("input", {
+                      id: "avb-pool-limit-" + index,
                       className: "avb-input avb-num",
                       type: "number",
                       min: 1,
@@ -800,7 +842,7 @@
                 className: "avb-btn",
                 disabled: disabled,
                 "data-avb-pool-clear": true,
-                onClick: props.clearPool || props.resetPool,
+                onClick: props.clearPool,
                 children: "清空模型池"
               })
               : null
@@ -828,7 +870,7 @@
           valueField("maxImageBytes", props, state, "图片大小上限（字节）", "超过上限的图片会跳过转写。", true),
           valueField("retries", props, state, "识图失败重试次数", "识别失败后自动重试的次数；0 表示不重试。", true),
           valueField("retryDelayMs", props, state, "重试退避基数（毫秒）", "第 n 次重试等待 基数×n 毫秒。", true),
-          valueField("maxConcurrent", props, state, "多图并发上限", "同一条消息里同时识别的图片数量上限。", true),
+          valueField("maxConcurrent", props, state, "多图并发上限", "整个插件同时在途的识图请求上限，跨消息、跨会话一起算；每个池条目另有自己的并发上限。", true),
           valueField("failureThreshold", props, state, "模型熔断阈值（次）", "同一模型连续失败多少次后临时停止派发；0 表示不熔断。", true),
           valueField("cooldownMs", props, state, "熔断冷却时长（毫秒）", "熔断后暂停派发该模型的时长；结束后只放一个探测请求，成功即恢复。", true),
           valueField("historyRetentionDays", props, state, "识图历史保留天数", "识图历史（每张图片一条记录）的保留时长；0 表示不自动清理。", true),
@@ -838,8 +880,7 @@
             removeEntry: props.removeEntry,
             editEntry: props.editEntry,
             loadCatalog: props.loadCatalog,
-            clearPool: props.clearPool,
-            resetPool: props.resetPool
+            clearPool: props.clearPool
           }, "pool"),
           jsxs("label", {
             className: "avb-prompt",
@@ -912,9 +953,42 @@
         }
       }
 
+      /**
+       * 调度下一帧。
+       *
+       * 优先用 requestAnimationFrame：旧转写块的标记要先在屏幕上出现一帧才会被
+       * 剥掉，用定时器节流等于把这个窗口拉长成定时器的间隔。没有 rAF 的环境
+       * （非浏览器外壳、测试沙箱）退回 16ms 定时器，行为等价于「下一帧」。
+       */
+      var nextFrame = typeof requestAnimationFrame === "function"
+        ? function (callback) { return requestAnimationFrame(callback); }
+        : function (callback) { return setTimeout(callback, 16); };
+      var stopFrame = typeof cancelAnimationFrame === "function"
+        ? function (handle) { if (handle) cancelAnimationFrame(handle); }
+        : function (handle) { if (handle) clearTimeout(handle); };
+
+      /**
+       * 旧式转写块的 CSS 兜底：给 START 所在文本的父元素加 hidden。
+       *
+       * 剥离只改 text node 的 data —— React 重渲染时完全可能把正文写回来，
+       * 于是标记没了、正文重新可见。hidden 属性不参与 React 的 style 对账，
+       * 即便正文回写，容器整体也不显示（display:none 会被宿主样式覆盖）。
+       * 只在父元素剥空（没有剩余文字、也没有图片/视频）时加，
+       * 否则会把 START 之前的用户文字一起藏掉。
+       */
+      function hideStrippedContainer(node) {
+        var element = node && node.parentElement;
+        if (!element || !element.setAttribute) return;
+        if (element === document.body) return;
+        if (element.hasAttribute && element.hasAttribute("hidden")) return;
+        if (element.textContent && element.textContent.trim() !== "") return;
+        if (element.querySelector && element.querySelector("img,svg,video,canvas")) return;
+        element.setAttribute("hidden", "");
+      }
+
       function registerSettings(ctx) {
         var scope = ctx.configForms.get(SETTINGS_NS);
-        var controller = new AutoVisionController(scope, ctx.configForms.describe(), ctx);
+        var controller = new AutoVisionController(scope, ctx);
         ctx.effect(function () { return function () { controller.dispose(); }; }, "auto-vision-bridge: 配置表单");
         ctx.effect(function () {
           return ctx.configForms.whileServed([SETTINGS_NS], function () {
@@ -962,15 +1036,35 @@
 
       /** 识图历史取数路由（浏览器相对路径）。 */
       var HISTORY_ROUTE = "api/auto-vision-bridge.history";
-      /** 明细表最多显示的行数。 */
+      /** 明细表默认显示的行数。 */
       var HISTORY_ROWS = 20;
+      /** 单次取数超时：路由卡住时不能让「读取中…」一直挂着、刷新按钮还点不动。 */
+      var HISTORY_TIMEOUT_MS = 15000;
+      /** 页面常开时的自动刷新间隔。 */
+      var HISTORY_POLL_MS = 30000;
 
       /** 格式化耗时。 */
       function formatDuration(ms) {
+        // 后端在没有样本时给 null 而不是 0：0 ms 会被读成「瞬间完成」。
+        if (ms === null || ms === undefined) return "—";
         var value = Number(ms);
         if (!isFinite(value) || value < 0) return "—";
         if (value < 1000) return Math.round(value) + " ms";
         return (value / 1000).toFixed(2) + " s";
+      }
+
+      /** 保留天数文案：0 是「不自动清理」，不能显示成「保留 0 天」或「若干天」。 */
+      function retentionText(snapshot) {
+        var days = snapshot ? snapshot.retentionDays : undefined;
+        if (days === 0) return "每张图一条记录，永久保留";
+        if (typeof days === "number" && days > 0) return "每张图一条记录，保留 " + days + " 天";
+        return "每张图一条记录，保留若干天";
+      }
+
+      /** 只取时分秒，用于「更新于 HH:MM:SS」。 */
+      function formatClock(time) {
+        var full = formatTime(time);
+        return full === "—" ? full : full.slice(-8);
       }
 
       /** 格式化百分比。 */
@@ -990,47 +1084,108 @@
           + pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
       }
 
-      /** 一次取数；失败给出中文提示而不是抛错。 */
-      function readHistory(signal) {
-        return fetch(HISTORY_ROUTE, { signal: signal, credentials: "same-origin" })
+      /**
+       * 一次取数；失败给出中文提示而不是抛错。
+       *
+       * 超时由 AbortSignal.timeout 兜底：路由挂住时 fetch 会一直 pending，
+       * 页面就会永远停在「读取中…」，刷新按钮也没法解锁。
+       */
+      function readHistory(signal, timeoutMs) {
+        var limit = timeoutMs > 0 ? timeoutMs : HISTORY_TIMEOUT_MS;
+        var timeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(limit)
+          : undefined;
+        // 外部 signal 与超时 signal 要同时生效：前者负责「新一轮取数作废上一轮」，
+        // 后者负责「这一轮自己别挂死」。
+        var merged = signal;
+        if (timeout && signal && typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
+          merged = AbortSignal.any([signal, timeout]);
+        }
+        return fetch(HISTORY_ROUTE, { signal: merged, credentials: "same-origin" })
           .then(function (response) {
             if (!response.ok) throw new Error("HTTP " + response.status);
             return response.json();
           })
           .catch(function (error) {
-            if (error && error.name === "AbortError") return null;
+            if (error && error.name === "AbortError") {
+              // 被新一轮取数作废：静默丢弃，由新一轮的结果说话。
+              if (signal && signal.aborted) return null;
+              return { error: "读取识图历史超时（" + Math.round(limit / 1000) + " 秒），请重试。" };
+            }
             return { error: "读取识图历史失败：" + (error && error.message ? error.message : String(error)) };
           });
       }
 
-      /** 极简 store：getSnapshot / subscribe / load。 */
-      function createHistorySource() {
+      /**
+       * 极简 store：getSnapshot / subscribe / load。
+       *
+       * options.timeoutMs 只给测试注入短超时用；生产走 15 秒常量。
+       */
+      function createHistorySource(options) {
         var listeners = [];
         var snapshot = null;
         var error = null;
-        var loading = false;
+        // 首帧就是「读取中」：先闪一下「暂无识图记录」比先闪一下空白更让人困惑。
+        var loading = true;
         var controller = null;
+        var updatedAt = 0;
+        var timer = 0;
+        var timeoutMs = options && Number(options.timeoutMs) > 0
+          ? Number(options.timeoutMs)
+          : HISTORY_TIMEOUT_MS;
         var notify = function () {
           for (var i = 0; i < listeners.length; i++) listeners[i]();
         };
+        var settle = function () {
+          if (timer) { clearTimeout(timer); timer = 0; }
+          controller = null;
+          loading = false;
+          notify();
+        };
         var load = function () {
-          if (controller !== null) controller.abort();
+          // 判重入看 controller：上一轮还没落地时再来一次，旧的那轮必须作废，
+          // 否则两轮结果会互相覆盖（慢的那轮把新数据盖掉）。
+          if (controller !== null) {
+            if (timer) { clearTimeout(timer); timer = 0; }
+            controller.abort();
+          }
           controller = new AbortController();
+          var current = controller;
           loading = true;
           error = null;
           notify();
-          readHistory(controller.signal).then(function (value) {
-            if (controller === null || controller.signal.aborted) return;
-            loading = false;
-            if (value === null) return;
-            if (value.error) error = value.error;
-            else snapshot = value;
-            notify();
+          // 状态层超时：AbortSignal.timeout 只管传输层，UI 的「读取中」与刷新按钮
+          // 必须在这里复位，否则路由挂住时页面永远停在读取中。
+          timer = setTimeout(function () {
+            if (controller !== current) return;
+            current.abort();
+            error = "读取识图历史超时（" + Math.round(timeoutMs / 1000) + " 秒），请重试。";
+            settle();
+          }, timeoutMs);
+          readHistory(current.signal, timeoutMs).then(function (value) {
+            if (controller !== current || current.signal.aborted) return;
+            if (value !== null) {
+              if (value.error) error = value.error;
+              else {
+                snapshot = value;
+                updatedAt = Date.now();
+              }
+            }
+            settle();
+          }, function () {
+            if (controller !== current) return;
+            error = "读取识图历史失败。";
+            settle();
           });
         };
         return {
           getSnapshot: function () {
-            return { snapshot: snapshot, error: error, loading: loading };
+            return {
+              snapshot: snapshot,
+              error: error,
+              loading: loading,
+              updatedAt: updatedAt
+            };
           },
           subscribe: function (listener) {
             listeners.push(listener);
@@ -1038,6 +1193,13 @@
               var index = listeners.indexOf(listener);
               if (index >= 0) listeners.splice(index, 1);
             };
+          },
+          /** 页面卸载：作废在途请求并清掉超时定时器，否则离开后还会打接口。 */
+          dispose: function () {
+            if (controller !== null) controller.abort();
+            if (timer) { clearTimeout(timer); timer = 0; }
+            controller = null;
+            listeners = [];
           },
           load: load
         };
@@ -1177,17 +1339,46 @@
         var snapshot = state.snapshot;
         var summary = snapshot && snapshot.summary ? snapshot.summary : null;
         var records = snapshot && Array.isArray(snapshot.records) ? snapshot.records : [];
+        // 「显示全部」只在明细被截断时才有意义；默认 20 行足够看清最近发生了什么。
+        var expanded = useState(false);
+        var showAll = expanded[0] === true;
         var children = [
           jsxs("div", {
             key: "head",
             className: "avbhist-head",
             children: [
-              jsx("h2", { className: "avbhist-title", children: "识图历史" }),
-              jsx("p", {
-                className: "avbhist-desc",
-                children: "每张图一条记录，保留 "
-                  + (snapshot && snapshot.retentionDays ? snapshot.retentionDays + " 天" : "若干天")
-              })
+              jsxs("div", {
+                key: "row",
+                className: "avbhist-headRow",
+                children: [
+                  jsx("h2", { key: "t", className: "avbhist-title", children: "识图历史" }),
+                  jsxs("div", {
+                    key: "ops",
+                    className: "avbhist-ops",
+                    children: [
+                      // 「更新于」让人一眼判断数据新不新，不用去猜有没有自动刷新。
+                      state.updatedAt
+                        ? jsx("span", {
+                          key: "u",
+                          className: "avbhist-stamp",
+                          children: "更新于 " + formatClock(state.updatedAt)
+                        })
+                        : null,
+                      jsx("button", {
+                        key: "r",
+                        type: "button",
+                        className: "avb-btn",
+                        // 取数中禁用；超时或失败后 loading 已复位，按钮自然解锁。
+                        disabled: state.loading === true,
+                        "data-avbhist-refresh": true,
+                        onClick: props.refresh || function () {},
+                        children: state.loading ? "刷新中…" : "刷新"
+                      })
+                    ]
+                  })
+                ]
+              }),
+              jsx("p", { key: "d", className: "avbhist-desc", children: retentionText(snapshot) })
             ]
           })
         ];
@@ -1211,7 +1402,35 @@
             // 模型分布用条列表而不是一行字：这是页面唯一的信息可视化，也省掉一行冗余标签。
             children.push(jsx(ModelBars, { key: "models", models: summary.models }));
           }
-          children.push(jsx(HistoryTable, { key: "tb", rows: records.slice(0, HISTORY_ROWS) }));
+          children.push(jsx(HistoryTable, {
+            key: "tb",
+            rows: showAll ? records : records.slice(0, HISTORY_ROWS)
+          }));
+          // 明细被截断时要说清截了多少，否则用户会以为历史只剩 20 条。
+          // 空表时表体里的「暂无识图记录」已经说明了，不必再堆一行「共 0 条」。
+          if (records.length > 0) children.push(jsxs("div", {
+            key: "rows",
+            className: "avbhist-rowsHint",
+            children: [
+              jsx("span", {
+                key: "c",
+                className: "avbhist-rowsCount",
+                children: records.length > HISTORY_ROWS && !showAll
+                  ? "仅显示最近 " + HISTORY_ROWS + " 条 / 共 " + records.length + " 条"
+                  : "共 " + records.length + " 条"
+              }),
+              records.length > HISTORY_ROWS
+                ? jsx("button", {
+                  key: "b",
+                  type: "button",
+                  className: "avb-btn",
+                  "data-avbhist-showall": showAll ? "false" : "true",
+                  onClick: function () { expanded[1](!showAll); },
+                  children: showAll ? "收起" : "显示全部"
+                })
+                : null
+            ]
+          }));
         }
         return jsx("div", { className: "avbhist-page", children: children });
       }
@@ -1224,9 +1443,17 @@
           var setState = state[1];
           useEffect(function () {
             var listener = function () { setState(source.getSnapshot()); };
-            var dispose = source.subscribe(listener);
+            var unsubscribe = source.subscribe(listener);
             source.load();
-            return dispose;
+            // 页面常开时 30 秒自动刷一次：识图是持续发生的，
+            // 停在半小时前的数据比没有数据更误导。
+            var poll = setInterval(function () { source.load(); }, HISTORY_POLL_MS);
+            return function () {
+              // 卸载必须清定时器并作废在途请求，否则离开页面后还在偷偷打接口。
+              clearInterval(poll);
+              unsubscribe();
+              source.dispose();
+            };
           }, []);
           return state[0];
         };
@@ -1238,7 +1465,13 @@
               label: "识图历史",
               // 参考实现（model-pool / session-changes）都声明 inject，
               // 缺了它主页面注册不生效、渲染出空白。
-              inject: function () { return { useHistory: useHistory }; }
+              inject: function () {
+                return {
+                  useHistory: useHistory,
+                  // 刷新按钮直接走 store 的 load：它自己负责作废上一轮并复位状态。
+                  refresh: function () { source.load(); }
+                };
+              }
             }, HistoryPage);
           });
         }, "auto-vision-bridge: 识图历史主页面");
@@ -1270,32 +1503,44 @@
             var nodes = [];
             while (walker.nextNode()) nodes.push(walker.currentNode);
             for (var i = 0; i < nodes.length; i++) {
+              // 已脱离文档的节点由 React 持有，写它只会和下一次重渲染打架
+              // （真值被覆盖回来，我们写的又消失）。没挂进文档就先不动。
+              if (nodes[i].isConnected === false) continue;
               // 优先按跨节点范围清理：START 与 END 常落在不同的 text node。
               var cleared = stripBridgedRange(nodes[i]);
               if (cleared.length > 0) {
                 for (var j = 0; j < cleared.length; j++) hideEmptyBubble(cleared[j]);
+                hideStrippedContainer(nodes[i]);
                 continue;
               }
               var cleaned = stripBridgedText(nodes[i].data);
               if (cleaned !== nodes[i].data) {
                 nodes[i].data = cleaned;
                 hideEmptyBubble(nodes[i]);
+                hideStrippedContainer(nodes[i]);
               }
             }
           }
 
-          // 初次扫描覆盖刷新后的持久消息；observer 覆盖后续流式/多图 DOM 更新。
-          scan();
-          // 节流：观察器监听的是整个 body，流式输出时每秒几十次变更，
-          // 每次都跑一遍全树 TreeWalker 会把主线程占满，导致掉帧和视觉抖动。
-          // 清理旧标记不是实时需求，攒 300ms 扫一次足够。
-          var pending = 0;
-          var observer = new MutationObserver(function () {
-            if (pending) return;
-            pending = setTimeout(function () { pending = 0; scan(); }, 300);
-          });
+          // 用 rAF 合批：观察器监听整个 body，流式输出时每秒几十次变更，
+          // 每次全树 TreeWalker 会占满主线程。攒到下一帧只扫一遍，既保住帧率，
+          // 又把旧转写标记的可见窗口从 300ms 压到一帧。
+          // 首帧也走同一条路径，刷新后的持久消息只在第一帧后被剥掉。
+          var scheduled = false;
+          var frame = 0;
+          var scheduleScan = function () {
+            if (scheduled) return;
+            scheduled = true;
+            frame = nextFrame(function () { scheduled = false; frame = 0; scan(); });
+          };
+          var observer = new MutationObserver(scheduleScan);
+          scheduleScan();
           observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-          return function () { if (pending) clearTimeout(pending); observer.disconnect(); };
+          return function () {
+            stopFrame(frame);
+            scheduled = false;
+            observer.disconnect();
+          };
         }, "auto-vision-bridge: 隐藏转写清理");
       }
 
@@ -1320,6 +1565,12 @@
         formatDuration,
         formatPercent,
         formatTime,
+        formatClock,
+        retentionText,
+        HISTORY_TIMEOUT_MS,
+        HISTORY_POLL_MS,
+        createHistorySource,
+        HistoryPage,
         shortenSessionId,
         imageLabelOf
       };

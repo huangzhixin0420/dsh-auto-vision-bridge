@@ -54,6 +54,24 @@ const ConfigBase = z.object({
   /** 视觉模型池；条目来自 DSH 模型目录，可自由增减。 */
   pool: z.array(PoolEntry).default([]),
   /**
+   * 图片上传准入策略：给哪些「声明为纯文本」的模型补 image 能力。
+   *
+   * 背景：文本模型能发图全靠这一层 —— 宿主在上传准入处读 `llm.resolveModelInfo`
+   * 的 `inputModalities`，没声明 image 就直接以 MODEL_DOES_NOT_SUPPORT_IMAGES 拒收，
+   * 转写根本没机会发生。
+   *
+   * - `all`（默认）：所有声明为文本的模型都补 image。保「文本模型能发图」这个主功能，
+   *   任何路由、任何新会话第一张图都能上传；代价是 read_image / ACP / CUA 这些闸门
+   *   也会看到伪造的 image 能力（它们会被放行，但发请求时宿主仍按 adapter 的真实能力
+   *   剥成占位符 —— 假放行）。
+   * - `pool`：只给配置模型池里的路由 ∪ pre-step 观察到的路由补。副作用小（池外闸门
+   *   看到真实能力），但池外路由的新会话「第一张图」会在 pre-step 发生前被拒，
+   *   用户得先发一句话才放行。
+   *
+   * 缺省或非法值一律按 `all` 处理：配置坏了不能把主功能弄没（见 lib/route.js）。
+   */
+  admission: z.union([z.const("all"), z.const("pool")]).default("all"),
+  /**
    * provider 层桥接：注册一个包装 provider，在它自己的 adapter 里把图片转成文字，
    * 再交给真实 provider。
    *
@@ -96,7 +114,18 @@ const ConfigBase = z.object({
 export const Config = ConfigBase.volatile();
 
 export function resolveConfig(raw) {
-  return ConfigBase(raw ?? {});
+  const input = raw ?? {};
+  try {
+    return ConfigBase(input);
+  } catch (error) {
+    // admission 写坏不能让整份配置解析失败：解析失败会让插件装配直接抛错，
+    // 「文本模型能发图」的主功能跟着消失。按 all 兜底重解析一次；错误若来自
+    // 别的字段，第二次同样会抛，照常暴露（不掩盖真正的配置错误）。
+    if (input && typeof input === "object" && input.admission !== undefined) {
+      return ConfigBase({ ...input, admission: "all" });
+    }
+    throw error;
+  }
 }
 
 export function apply(ctx, config) {

@@ -17,11 +17,16 @@ import { testConfig } from "./helpers.js";
  * 表现出来是「本该找不到却读回了图」，非常难查。
  */
 let sandbox;
+let originalHome;
 before(() => {
+  originalHome = process.env.HOME;
   sandbox = mkdtempSync(join(tmpdir(), "avb-attachment-test-"));
   process.env.HOME = sandbox;
 });
 after(() => {
+  // 恢复 HOME：别把「HOME 指向已删除目录」的状态留给后续用例。
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
   if (sandbox) rmSync(sandbox, { recursive: true, force: true });
 });
 

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { PoolScheduler, poolEmptyMessage, poolEntryKey, resolvePool } from "../lib/pool.js";
 import { testConfig } from "./helpers.js";
 
@@ -267,4 +268,190 @@ test("分层派发：高优先级条目释放后，后续派发回到高优先�
   assert.equal(third.model, "high");
   scheduler.release(second.index);
   scheduler.release(third.index);
+});
+
+test("条目键带分隔符：provider/model 首尾拼接不再互相撞键", () => {
+  // 早先直接拼接，这两组会拼成同一个键 "c2avision"，共享一份在途计数与熔断状态。
+  const left = poolEntryKey({ provider: "c2a", model: "vision" });
+  const right = poolEntryKey({ provider: "c2av", model: "ision" });
+  assert.notEqual(left, right);
+  const pool = resolvePool({
+    ...testConfig(),
+    pool: [
+      poolEntry({ provider: "c2a", model: "vision" }),
+      poolEntry({ provider: "c2av", model: "ision" }),
+    ],
+  });
+  assert.equal(pool.length, 2, "两个条目不该被当成重复条目去重掉");
+});
+
+test("排队超时：池一直满载时等待者按配置超时失败", async () => {
+  const pool = resolvePool({
+    ...testConfig(),
+    pool: [poolEntry({ model: "a", maxConcurrent: 1 })],
+  });
+  // 配置里的 timeoutMs 就是这张图的总预算，排队不该比请求本身更有耐心。
+  const scheduler = new PoolScheduler(() => pool, null, null, () => ({ timeoutMs: 30 }));
+  const held = await scheduler.acquire();
+  await assert.rejects(scheduler.acquire(), /等待可用模型超时/);
+  scheduler.release(held.index);
+});
+
+test("排队超时上限取配置 timeoutMs 与 60s 中更小的那个", () => {
+  const pool = resolvePool({ ...testConfig(), pool: [poolEntry()] });
+  const short = new PoolScheduler(() => pool, null, null, () => ({ timeoutMs: 500 }));
+  const long = new PoolScheduler(() => pool, null, null, () => ({ timeoutMs: 120000 }));
+  const bare = new PoolScheduler(() => pool);
+  assert.equal(short.queueWaitMs(), 500);
+  assert.equal(long.queueWaitMs(), 60000);
+  assert.equal(bare.queueWaitMs(), 60000);
+});
+
+test("clear() 显式拒绝排队等待者，不留悬挂 Promise", async () => {
+  const pool = resolvePool({
+    ...testConfig(),
+    pool: [poolEntry({ model: "a", maxConcurrent: 1 })],
+  });
+  const scheduler = new PoolScheduler(() => pool);
+  const held = await scheduler.acquire();
+  const waiting = scheduler.acquire();
+  scheduler.clear();
+  await assert.rejects(waiting, /已重置/);
+  assert.equal(scheduler.totalUsage(), 0);
+  assert.equal(scheduler.waiters.length, 0);
+  scheduler.release(held.index);
+});
+
+test("dispose() 与 clear() 同义：排队者立刻失败", async () => {
+  const pool = resolvePool({
+    ...testConfig(),
+    pool: [poolEntry({ model: "a", maxConcurrent: 1 })],
+  });
+  const scheduler = new PoolScheduler(() => pool);
+  await scheduler.acquire();
+  const waiting = scheduler.acquire();
+  scheduler.dispose();
+  await assert.rejects(waiting, /已重置/);
+  assert.equal(scheduler.waiters.length, 0);
+});
+
+test("池被清空后，排队等待者立刻收到明确失败而不是永远等", async () => {
+  let config = testConfig({ pool: [poolEntry({ model: "a" })] });
+  const scheduler = new PoolScheduler(() => resolvePool(config));
+  const held = await scheduler.acquire();
+  const waiting = scheduler.acquire();
+  config = testConfig({ pool: [] });
+  scheduler.release(held.index);
+  await assert.rejects(waiting, /无可用条目/);
+});
+
+test("池条目被替换后，排队者会被新条目接走而不是卡死", async () => {
+  let config = testConfig({ pool: [poolEntry({ model: "a" })] });
+  const scheduler = new PoolScheduler(() => resolvePool(config));
+  const held = await scheduler.acquire();
+  assert.equal(held.model, "a");
+  const waiting = scheduler.acquire();
+  config = testConfig({ pool: [poolEntry({ model: "b" })] });
+  scheduler.release(held.index);
+  const granted = await waiting;
+  assert.equal(granted.model, "b");
+  scheduler.release(granted.index);
+});
+
+test("运行期重排池条目后，在途计数仍按条目键累计，不超额派发", async () => {
+  let config = testConfig({
+    pool: [poolEntry({ model: "a", maxConcurrent: 2 })],
+  });
+  const scheduler = new PoolScheduler(() => resolvePool(config), () => 10);
+  const one = await scheduler.acquire();
+  const two = await scheduler.acquire();
+  assert.equal(scheduler.totalUsage(), 2);
+  // 在前面插一个条目：a 的配置下标从 0 变成 1。
+  // 按下标统计时 a 的在途数会被记到 0 号位上，重排后 a 看起来是空闲的，于是超额派发。
+  config = testConfig({
+    pool: [
+      poolEntry({ model: "b", maxConcurrent: 1 }),
+      poolEntry({ model: "a", maxConcurrent: 2 }),
+    ],
+  });
+  const three = await scheduler.acquire();
+  assert.equal(three.model, "b");
+  assert.equal(scheduler.pick(), undefined, "a 已满 2、b 已满 1，不该再派发");
+  assert.equal(scheduler.totalUsage(), 3);
+  scheduler.release(one.index);
+  scheduler.release(two.index);
+  scheduler.release(three.index);
+});
+
+test("条目被删掉时，在途计数与熔断状态一并回收", async () => {
+  const resets = [];
+  const breaker = {
+    isTripped: () => false,
+    blocked: () => false,
+    reset: (key) => resets.push(key),
+  };
+  let config = testConfig({ pool: [poolEntry({ model: "a" })] });
+  const scheduler = new PoolScheduler(() => resolvePool(config), null, breaker);
+  const held = await scheduler.acquire();
+  assert.equal(scheduler.totalUsage(), 1);
+  config = testConfig({ pool: [poolEntry({ model: "b" })] });
+  const next = await scheduler.acquire();
+  assert.equal(next.model, "b");
+  assert.equal(scheduler.totalUsage(), 1, "消失条目的在途清零，新条目单独计数");
+  assert.deepEqual(resets, [poolEntryKey({ provider: "c2a", model: "a" })], "消失的键要从熔断器里回收");
+  // 旧槽位已被回收，迟到的 release 不该误伤新条目。
+  scheduler.release(held.index);
+  assert.equal(scheduler.totalUsage(), 1);
+  scheduler.release(next.index);
+});
+
+test("熔断器里残留的旧键也会被回收，不只是调度器见过的键", async () => {
+  const states = new Map([
+    [poolEntryKey({ provider: "c2a", model: "gone" }), { failures: 3, cooldownUntil: Date.now() + 60000 }],
+    [poolEntryKey({ provider: "c2a", model: "a" }), { failures: 0, cooldownUntil: 0 }],
+  ]);
+  const resets = [];
+  const breaker = {
+    states,
+    isTripped: () => false,
+    blocked: () => false,
+    reset: (key) => { resets.push(key); states.delete(key); },
+  };
+  const pool = resolvePool({ ...testConfig(), pool: [poolEntry({ model: "a" })] });
+  const scheduler = new PoolScheduler(() => pool, null, breaker);
+  await scheduler.pick();
+  // 「gone」从没进过调度器的池，但熔断器里有它的状态（比如上次进程留下的），
+  // 同样要收掉，否则 diagnostics 里会一直挂着一条不存在的模型。
+  assert.deepEqual(resets, [poolEntryKey({ provider: "c2a", model: "gone" })]);
+});
+
+test("未显式传配置读取器时，排队超时从熔断器借同一份配置", async () => {
+  const pool = resolvePool({
+    ...testConfig(),
+    pool: [poolEntry({ model: "a", maxConcurrent: 1 })],
+  });
+  // 生产路径（vision-client）只给调度器三个参数，配置读取器只能从熔断器借；
+  // 借不到就会退化成固定 60s，配置改小 timeoutMs 也就不生效了。
+  const breaker = { isTripped: () => false, blocked: () => false, getConfig: () => ({ timeoutMs: 25 }) };
+  const scheduler = new PoolScheduler(() => pool, null, breaker);
+  assert.equal(scheduler.queueWaitMs(), 25);
+  const held = await scheduler.acquire();
+  await assert.rejects(scheduler.acquire(), /等待可用模型超时/);
+  scheduler.release(held.index);
+});
+
+test("等待者被唤醒后不再挂着 abort 监听，长会话里不会持续泄漏", async () => {
+  const pool = resolvePool({
+    ...testConfig(),
+    pool: [poolEntry({ model: "a", maxConcurrent: 1 })],
+  });
+  const scheduler = new PoolScheduler(() => pool);
+  const controller = new AbortController();
+  const held = await scheduler.acquire();
+  const waiting = scheduler.acquire(controller.signal);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 1);
+  scheduler.release(held.index);
+  const granted = await waiting;
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0, "settle 后必须摘掉监听");
+  scheduler.release(granted.index);
 });

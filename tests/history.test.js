@@ -44,7 +44,9 @@ function record(overrides = {}) {
 test("记录落盘带全部字段，时间戳由账本补齐", async () => {
   const table = fakeTable();
   const history = new VisionHistory({ store: table, now: () => 1000, random: () => "aaa" });
-  await history.record(record());
+  history.record(record());
+  // record() 是 fire-and-forget：落盘要等 flush()。
+  await history.flush();
   assert.equal(table.calls.put.length, 1);
   const [key, value] = table.calls.put[0];
   assert.equal(key, "1000-aaa");
@@ -64,7 +66,8 @@ test("记录落盘带全部字段，时间戳由账本补齐", async () => {
 test("失败记录也落盘，带失败原因", async () => {
   const table = fakeTable();
   const history = new VisionHistory({ store: table, now: () => 1, random: () => "b" });
-  await history.record(record({ ok: false, error: "视觉请求超时（60000ms）", provider: "", model: "" }));
+  history.record(record({ ok: false, error: "视觉请求超时（60000ms）", provider: "", model: "" }));
+  await history.flush();
   const [, value] = table.calls.put[0];
   assert.equal(value.ok, false);
   assert.equal(value.error, "视觉请求超时（60000ms）");
@@ -76,7 +79,8 @@ test("写失败只记日志，不抛给调用方", async () => {
   table.put = async () => { throw new Error("磁盘满了"); };
   const history = new VisionHistory({ store: table, now: () => 1, random: () => "c" });
   const warnings = [];
-  await history.record(record(), { warn: (m) => warnings.push(m) });
+  history.record(record(), { warn: (m) => warnings.push(m) });
+  await history.flush();
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /识图历史写入失败/);
 });
@@ -156,4 +160,91 @@ test("保留天数读取：非法值退回默认，0 表示不清理", () => {
 test("记录键含时间戳与随机后缀，避免同毫秒并发撞键", () => {
   assert.equal(historyKey(100, "aaa"), "100-aaa");
   assert.notEqual(historyKey(100, "aaa"), historyKey(100, "bbb"));
+});
+
+test("list 按 cutoff 过滤过期记录，不依赖磁盘上是否已删", async () => {
+  const now = 1_800_000_000_000;
+  const day = 24 * 60 * 60 * 1000;
+  const table = fakeTable([
+    ["old", { time: now - 10 * day, ok: true }],
+    ["fresh", { time: now - 1000, ok: true }],
+  ]);
+  const history = new VisionHistory({ store: table, now: () => now });
+  // 不带 cutoff：全部返回（磁盘上还在的记录都能看到）。
+  assert.equal((await history.list(0)).length, 2);
+  // 带 cutoff（保留期 7 天）：过期记录被过滤掉。
+  const fresh = await history.list(0, { cutoff: now - 7 * day });
+  assert.deepEqual(fresh.map((r) => r.time), [now - 1000]);
+  // 过滤只发生在 list 层，磁盘上的记录没有被动过。
+  assert.equal(table.map.has("old"), true);
+});
+
+test("record 不阻塞调用方：flush 才等落盘", async () => {
+  const table = fakeTable();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  table.put = async (key, value) => {
+    await gate;
+    table.calls.put.push([key, value]);
+  };
+  const history = new VisionHistory({ store: table, now: () => 1, random: () => "z" });
+  const returned = history.record(record());
+  // 同步返回：此时写盘还卡在 gate 上，调用方没有等磁盘。
+  assert.equal(returned, undefined);
+  assert.equal(table.calls.put.length, 0);
+  release();
+  await history.flush();
+  assert.equal(table.calls.put.length, 1);
+  assert.equal(table.calls.put[0][0], "1-z");
+});
+
+test("写入按条数阈值增量清理过期记录", async () => {
+  const now = 1_800_000_000_000;
+  const day = 24 * 60 * 60 * 1000;
+  const table = fakeTable([["old", { time: now - 30 * day, ok: true }]]);
+  const history = new VisionHistory({
+    store: table,
+    now: () => now,
+    random: () => "x",
+    retention: () => 7,
+  });
+  // 阈值是每 100 条：写 99 条不清理，第 100 条触发一次。
+  for (let index = 0; index < 99; index += 1) history.record(record());
+  await history.flush();
+  assert.equal(table.calls.deleteMany.length, 0);
+  history.record(record());
+  await history.flush();
+  assert.equal(table.calls.deleteMany.length, 1);
+  assert.deepEqual(table.calls.deleteMany[0], ["old"]);
+  assert.equal(table.map.has("old"), false);
+});
+
+test("距上次清理超过 1 小时也会触发增量清理", async () => {
+  const day = 24 * 60 * 60 * 1000;
+  let clock = 1_800_000_000_000;
+  const table = fakeTable([["old", { time: clock - 30 * day, ok: true }]]);
+  const history = new VisionHistory({
+    store: table,
+    now: () => clock,
+    random: () => "a",
+    retention: () => 7,
+  });
+  // 构造时视为刚清理过：首写不触发。
+  history.record(record());
+  await history.flush();
+  assert.equal(table.calls.deleteMany.length, 0);
+  clock += 60 * 60 * 1000 + 1;
+  history.record(record());
+  await history.flush();
+  assert.equal(table.calls.deleteMany.length, 1);
+});
+
+test("保留期为 0 时增量清理不动作，避免白读一遍全量", async () => {
+  const now = 1_800_000_000_000;
+  const table = fakeTable([["old", { time: now - 30 * 24 * 60 * 60 * 1000, ok: true }]]);
+  const history = new VisionHistory({ store: table, now: () => now, random: () => "n", retention: () => 0 });
+  for (let index = 0; index < 120; index += 1) history.record(record());
+  await history.flush();
+  assert.equal(table.calls.deleteMany.length, 0);
+  assert.equal(table.map.has("old"), true);
 });

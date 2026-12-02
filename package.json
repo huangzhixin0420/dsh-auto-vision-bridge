@@ -1,6 +1,6 @@
 {
   "name": "dsh-auto-vision-bridge",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "DSH 文本模型图片自动转写桥接，转写以独立会话事件注入上下文，并提供共享视觉客户端的 inspect_image 工具。",
   "keywords": [
     "deepseek-harness",
@@ -21,7 +21,8 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "check": "node --check index.js && node --check client.js && node -e \"const{readdirSync}=require('node:fs');const{execFileSync}=require('node:child_process');for(const f of readdirSync('lib'))if(f.endsWith('.js'))execFileSync(process.execPath,['--check','lib/'+f],{stdio:'inherit'})\""
   },
   "exports": {
     ".": "./index.js",
@@ -36,7 +37,7 @@
       "platform": "web"
     },
     "compatibility": {
-      "dsh": ">=0.2.0-rc.2 <0.3.0 || 0.2.1-rc.1 || 0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.2-rc.3",
+      "dsh": ">=0.2.2-rc.1 <0.3.0",
       "node": ">=20.18",
       "profiles": [
         "web"
@@ -54,13 +55,11 @@
     "node": ">=20.18"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "^3.18.5",
-    "zod": "4.6.7"
+    "@deepseek-ai/schemastery": "^3.18.5"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/dsh-storage-domain": ">=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.3.0 || 0.2.1-rc.1 || 0.2.1-rc.2 || 0.2.1-rc.3 || 0.2.1-rc.4 || 0.2.1-rc.5 || 0.2.2-rc.1 || 0.2.2-rc.2"
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.3.0"
   },
   "license": "MIT",
   "devDependencies": {
