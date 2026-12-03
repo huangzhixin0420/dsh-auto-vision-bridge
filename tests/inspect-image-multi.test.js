@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { createInspectImageTool } from "../lib/inspect-image.js";
+import { createInspectImageTool, INSPECT_IMAGE_IO_CONCURRENCY, MAX_INSPECT_TASKS } from "../lib/inspect-image.js";
 import { findUserImageAttachment, listSessionImages } from "../lib/image-source.js";
 import { VisionClient } from "../lib/vision-client.js";
 import { fakeAttachments, fakeLlm, identityDefineTool, testConfig } from "./helpers.js";
@@ -17,28 +17,105 @@ const bytes = Buffer.from("fake-png-for-multi-test");
  * 字节相同的三张图只会发一次请求，测不出并发。
  */
 const FILES = ["a.png", "b.png", "c.png"];
+/** 批量用例用的图集：一次传 5~16 张都从这里取。 */
+const BATCH_FILES = Array.from({ length: 12 }, (_, index) => `p${String(index).padStart(2, "0")}.png`);
 const fileBytes = new Map();
+/**
+ * 附件名 → 内容哈希前缀（`sha256:` + 12 位 hex）。
+ *
+ * 与 fakeAttachments.saveImages 生成附件 ID 的规则一致，用来反查「这次识别的是哪张图」。
+ */
+const idByFile = new Map();
+
+// HOME 沙箱：attachmentId 不在会话里时插件会回落到全局附件库（${homedir()}/.dsh/attachments）。
+// 不隔离就可能读到本机真实附件；隔离后测试既不读也不写真实 ~/.dsh。
+let homeSandbox;
+let originalHome;
+
+/** 登记一张测试图：字节表 + 附件 ID 反查表。 */
+function registerFile(name, data) {
+  fileBytes.set(name, data);
+  idByFile.set(name, `sha256:${data.toString("hex").slice(0, 12)}`);
+}
 
 before(async () => {
+  homeSandbox = await mkdtemp(join(tmpdir(), "dsh-multi-home-"));
+  originalHome = process.env.HOME;
+  process.env.HOME = homeSandbox;
   await mkdir(tempDir, { recursive: true });
   for (const [index, name] of FILES.entries()) {
     // 首字节各不相同：附件 ID 取的是内容哈希的前若干字节，开头不同才能区分。
-  const data = Buffer.concat([Buffer.from([0xa0 + index]), Buffer.from(`fake-png-multi-${index}`)]);
-    fileBytes.set(name, data);
+    const data = Buffer.concat([Buffer.from([0xa0 + index]), Buffer.from(`fake-png-multi-${index}`)]);
+    registerFile(name, data);
+    await writeFile(join(tempDir, name), data);
+  }
+  // 批量图集：首字节从 0xc0 起，与 a/b/c 不撞内容哈希。
+  for (const [index, name] of BATCH_FILES.entries()) {
+    const data = Buffer.concat([Buffer.from([0xc0 + index]), Buffer.from(`fake-png-batch-${index}`)]);
+    registerFile(name, data);
     await writeFile(join(tempDir, name), data);
   }
 });
 
 after(async () => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  await rm(homeSandbox, { recursive: true, force: true });
   await rm(tempDir, { recursive: true, force: true });
 });
 
+/**
+ * 取附件字节：先按 ref 的 name 查，再按附件 ID（内容哈希前缀）查。
+ *
+ * 早先这里恒返回 a.png 的字节 —— 所有附件 ID 都读到同一张图，既让
+ * 「按 ID 识别到的是哪张」这类断言失效，也会让视觉客户端按内容误命中缓存。
+ * 查不到直接报错，不静默拿别的图顶上。
+ */
+function bytesOf(ref) {
+  const name = typeof ref?.name === "string" ? ref.name : "";
+  const data = fileBytes.get(name) ?? idByFile.get(String(ref?.attachmentId ?? ""));
+  if (!data) {
+    throw new Error(`多图测试未登记该附件的字节：${String(ref?.attachmentId ?? name ?? "")}`);
+  }
+  return data;
+}
+
+/**
+ * 组装一个工具实例。
+ *
+ * options.io 用来量「取图 + 落附件」这一段的并发峰值：
+ * `{ readDelayMs, saveDelayMs, readInflight, readPeak, saveInflight, savePeak }`。
+ */
 function harness(routes = { "c2a/vision": "视觉结果" }, options = {}) {
+  const io = options.io ?? null;
   const attachments = fakeAttachments({
-    readImage(ref) {
-      return { ref, data: fileBytes.get("a.png") ?? bytes };
+    async readImage(ref) {
+      if (io) {
+        io.readInflight += 1;
+        io.readPeak = Math.max(io.readPeak, io.readInflight);
+      }
+      try {
+        if (io?.readDelayMs) await new Promise((done) => setTimeout(done, io.readDelayMs));
+        return { ref, data: bytesOf(ref) };
+      } finally {
+        if (io) io.readInflight -= 1;
+      }
     },
   });
+  // 落附件（admitImage → saveImages）与取图同属 IO 段，两段都要量到峰值。
+  const saveImages = attachments.saveImages.bind(attachments);
+  attachments.saveImages = async (inputs) => {
+    if (io) {
+      io.saveInflight += 1;
+      io.savePeak = Math.max(io.savePeak, io.saveInflight);
+    }
+    try {
+      if (io?.saveDelayMs) await new Promise((done) => setTimeout(done, io.saveDelayMs));
+      return await saveImages(inputs);
+    } finally {
+      if (io) io.saveInflight -= 1;
+    }
+  };
   const llm = fakeLlm(routes, options);
   const ctx = { attachments, llm, get(name) { return this[name]; } };
   const config = testConfig({ pool: [{ provider: "c2a", model: "vision", maxConcurrent: 4 }] });
@@ -103,7 +180,7 @@ test("单张失败只影响它自己，其余照常返回", async () => {
 
 test("path 与 attachmentId 可同时提供，序号按 path 在前、attachmentId 在后", async () => {
   const h = harness();
-  const ref = { attachmentId: "sha256:" + "b".repeat(64), mediaType: "image/png", bytes: bytes.byteLength, width: 1, height: 1, name: "m.png" };
+  const ref = { attachmentId: "sha256:" + "b".repeat(64), mediaType: "image/png", bytes: bytes.byteLength, width: 1, height: 1, name: "a.png" };
   const session = {
     header: { cwd: tempDir },
     events: [{ type: "user/message", data: { content: [{ type: "image", attachment: ref }] } }],
@@ -304,4 +381,79 @@ test("工具侧：渲染文本不再提全文路径", async () => {
   const text = rendered.map((part) => part.text).join("\n");
   assert.match(text, /全文/);
   assert.doesNotMatch(text, /全文已存文件/);
+});
+
+test("超过单次任务上限时明确报错，不会静默只处理前 N 张", async () => {
+  const h = harness();
+  // 17 张 = 上限 + 1；超限检查必须在取图之前，一张都不该动。
+  const paths = Array.from({ length: MAX_INSPECT_TASKS + 1 }, (_, index) =>
+    join(tempDir, BATCH_FILES[index % BATCH_FILES.length]));
+  await assert.rejects(
+    () => toolOf(h).execute({ paths }, { agent: { session: { header: { cwd: tempDir } } } }),
+    (error) => {
+      assert.match(
+        error.message,
+        new RegExp(`一次最多识别 ${MAX_INSPECT_TASKS} 张图片，本次传入 ${MAX_INSPECT_TASKS + 1} 张`),
+      );
+      return true;
+    },
+  );
+  assert.equal(MAX_INSPECT_TASKS, 16, "单次上限取 16：够覆盖常见批量，又不至于把峰值内存顶到 GB 级");
+  assert.equal(h.llm.calls.length, 0, "超限时不该发出任何识别请求");
+  assert.equal(h.attachments.saved.length, 0, "超限时不该落任何附件");
+});
+
+test("取图与落附件并发不超过上限，模型调用仍交给客户端池", async () => {
+  const io = { readDelayMs: 40, saveDelayMs: 15, readInflight: 0, readPeak: 0, saveInflight: 0, savePeak: 0 };
+  const h = harness({ "c2a/vision": "视觉结果" }, { delayMs: 5, io });
+  // 8 张图：超过 IO 池上限（4），能看出被限流而不是全量并发。
+  const refs = BATCH_FILES.slice(0, 8).map((name, index) => ({
+    attachmentId: `sha256:${String(index + 1).padStart(2, "0").repeat(32)}`,
+    name,
+    mediaType: "image/png",
+  }));
+  const session = {
+    header: { cwd: tempDir },
+    events: [{ type: "user/message", data: { content: refs.map((attachment) => ({ type: "image", attachment })) } }],
+  };
+  const result = await toolOf(h).execute(
+    { attachmentIds: refs.map((ref) => ref.attachmentId) },
+    { agent: { session } },
+  );
+
+  assert.equal(result.length, 8);
+  assert.deepEqual(result.map((item) => item.ok), Array.from({ length: 8 }, () => true));
+  // 断言写死 4：改实现（不清池）或改建议上限都必须同时改这里，测试才有牙齿。
+  assert.equal(INSPECT_IMAGE_IO_CONCURRENCY, 4, "IO 并发上限取 4");
+  // 前 4 个取图同时开始，第 5 个必须等前一个结束，所以峰值恰好等于上限。
+  assert.equal(io.readPeak, 4, "取图并发峰值应被限到 4，而不是全量 8");
+  assert.ok(io.savePeak <= 4, `落附件并发峰值不应超过上限，实测 ${io.savePeak}`);
+  assert.ok(io.savePeak >= 1, "落附件必须真的发生过");
+  // 模型调用由 VisionClient 池调度（maxConcurrent=4），没有被 IO 池重复限成 1。
+  assert.ok(h.llm.peak > 1, `模型调用应保持并发，实测峰值 ${h.llm.peak}`);
+});
+
+test("5~16 张批量结果顺序与内容一一对应", async () => {
+  const names = BATCH_FILES.slice(0, 12);
+  // 按图片内容回不同的文本，才能验证「第 i 项对应第 i 张图」而不是只有顺序下标对。
+  const h = harness({
+    "c2a/vision": (streamOptions) => {
+      const blob = JSON.stringify(streamOptions?.messages ?? "");
+      for (const [name, id] of idByFile) {
+        if (blob.includes(id)) return `来自 ${name}`;
+      }
+      return "未知图片";
+    },
+  });
+  const result = await toolOf(h).execute(
+    { paths: names.map((name) => join(tempDir, name)) },
+    { agent: { session: { header: { cwd: tempDir } } } },
+  );
+
+  assert.equal(result.length, 12);
+  assert.deepEqual(result.map((item) => item.index), names.map((_, index) => index));
+  assert.deepEqual(result.map((item) => item.id), names.map((name) => join(tempDir, name)));
+  assert.deepEqual(result.map((item) => item.source), names.map(() => "path"));
+  assert.deepEqual(result.map((item) => item.ok), names.map(() => true));
+  assert.deepEqual(result.map((item) => item.text), names.map((name) => `来自 ${name}`));
 });
