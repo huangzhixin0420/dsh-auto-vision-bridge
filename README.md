@@ -238,10 +238,12 @@ dsh plugin --profile web add git+https://github.com/huangzhixin0420/dsh-auto-vis
 
 | 项 | 要求 |
 |---|---|
-| DSH 运行时 | `>=0.2.2-rc.1 <0.3.0` |
-| `@deepseek-ai/dsh-tools` | `>=0.2.2-rc.1 <0.3.0`（与上一行同区间） |
-| `@deepseek-ai/cordis` | `~4.1.0` |
+| DSH 运行时 | `>=0.2.2-rc.1 <0.4.0`（0.2.2 与 0.3.x 都收） |
+| `@deepseek-ai/dsh-tools` | `>=0.2.2-rc.1 <0.4.0`（与上一行同区间） |
+| `@deepseek-ai/cordis` | `>=4.1.0 <5.0.0`（0.2.2 装 4.1.x，0.3.0 装 4.2.0） |
 | Node | `>=20.18` |
+
+0.3.0 适配：模型目录 RPC 从 `session/modelCatalog` 挪到 `models/catalog`（`ctx.remote.models.catalog()`），客户端两代兼容（`resolveModelCatalog`）。工具注册在 0.3.0 收成单参 `register(tool)`，本插件原本就只传一个参数（`lib/runtime.js:383`），无需改动。
 
 两处区间写在 `package.json` 的 `dsh.compatibility.dsh` 与 `peerDependencies` 里，**刻意不写 `engines.dsh`**：宿主一旦发现 `engines.dsh`，就只认它、完全忽略 `peerDependencies`（`dsh-app-boot/lib/index.js` 的 `unmetRequirements`），而「engines.dsh 与 peer 是否等价」没有在本机宿主上实测过，赌错的后果是插件直接被判不兼容、装不上。用 `peerDependencies` 是实打实验证过的路径。
 

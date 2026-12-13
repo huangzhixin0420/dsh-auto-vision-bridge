@@ -113,9 +113,12 @@ function settingsContext(overrides = {}) {
       failures: [],
     },
   };
+  // 0.3.0 形状：`remote.models` 是独立 cordis 服务（名字带点），经 ctx.get 取；
+  // 传 overrides.modelsCatalog 即可模拟 0.3.0 客户端（此时 remote.session 不再有 modelCatalog）。
   const ctx = {
     disposers: [],
     effect(fn) { const dispose = fn(); this.disposers.push(dispose); return dispose; },
+    get(name) { return name === "remote.models" ? overrides.modelsCatalog : undefined; },
     remote: {
       session: {
         async modelCatalog() { return catalog; },
@@ -960,4 +963,47 @@ test("模型目录读取挂死时超时置错误态并解锁刷新按钮", async
   const recovered = face.hooks.autoVision.getSnapshot();
   assert.equal(recovered.catalogStatus, "ready");
   assert.equal(recovered.catalogGroups.length, 1);
+});
+
+test("0.3.0：优先走 remote.models.catalog（models/catalog RPC）", async () => {
+  let modelsCalls = 0;
+  const { exports } = await loadClient();
+  const modelsCatalog = {
+    catalog() {
+      modelsCalls += 1;
+      return Promise.resolve({
+        ok: true,
+        value: {
+          groups: [{ id: "c2a", name: "c2a", models: [{ id: "vision-030", name: "v", inputModalities: ["image"] }] }],
+          failures: [],
+        },
+      });
+    },
+  };
+  const { ctx, registrations } = settingsContext({ modelsCatalog });
+  // 0.3.0 的 remote.session 没有 modelCatalog 了：留着一条会抛的实现，
+  // 确保走的确实是新通道而不是旧通道。
+  ctx.remote.session.modelCatalog = () => { throw new Error("0.3.0 已移除 session.modelCatalog"); };
+  exports.apply(ctx);
+  const face = registrations[0].inject();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const snapshot = face.hooks.autoVision.getSnapshot();
+  assert.equal(modelsCalls, 1, "0.3.0 上应调 remote.models.catalog");
+  assert.equal(snapshot.catalogStatus, "ready");
+  // 投影里 catalogGroups 是「候选行」形态：{ id, name, rows:[{provider,model,vision}] }。
+  assert.equal(snapshot.catalogGroups[0].rows[0].model, "vision-030");
+});
+
+test("0.2.2：remote.models 缺失时退回 remote.session.modelCatalog", async () => {
+  const { exports } = await loadClient();
+  const { ctx, registrations } = settingsContext();
+  assert.equal(ctx.get("remote.models"), undefined, "0.2.2 上 ctx.get('remote.models') 返回 undefined");
+  exports.apply(ctx);
+  const face = registrations[0].inject();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const snapshot = face.hooks.autoVision.getSnapshot();
+  assert.equal(snapshot.catalogStatus, "ready");
+  assert.equal(snapshot.catalogGroups[0].id, "c2a");
 });

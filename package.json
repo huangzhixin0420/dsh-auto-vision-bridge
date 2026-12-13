@@ -37,7 +37,7 @@
       "platform": "web"
     },
     "compatibility": {
-      "dsh": ">=0.2.2-rc.1 <0.3.0",
+      "dsh": ">=0.2.2-rc.1 <0.4.0",
       "node": ">=20.18",
       "profiles": [
         "web"
@@ -58,8 +58,8 @@
     "@deepseek-ai/schemastery": "^3.18.5"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.3.0"
+    "@deepseek-ai/cordis": ">=4.1.0 <5.0.0",
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.4.0"
   },
   "license": "MIT",
   "devDependencies": {

@@ -122,10 +122,14 @@ test("兼容矩阵用区间而不是 rc 枚举", () => {
   const compat = manifest.dsh?.compatibility?.dsh;
   assert.equal(typeof compat, "string");
   assert.doesNotMatch(compat, /\|\|/, "兼容范围不应是离散枚举的并集");
-  assert.match(compat, /^>=0\.2\.2-rc\.1 <0\.3\.0$/, "应收敛成「0.2.2-rc.1 起、0.3.0 之前」一个区间");
+  // 0.3.0 适配：上界从 <0.3.0 放宽到 <0.4.0。
+  // 宿主判定用 semver.satisfies(runtime, range, { includePrerelease: true })，
+  // 实测 <0.3.0 在 includePrerelease 下已放过 0.3.0-rc.1，但会拒绝 0.3.0 正式版，
+  // 所以放宽到 <0.4.0 才是「0.2.2 与 0.3.x 都收」的正确写法。
+  assert.match(compat, /^>=0\.2\.2-rc\.1 <0\.4\.0$/, "应收敛成「0.2.2-rc.1 起、0.4.0 之前」一个区间");
   // dsh-* 的 peer 与它同风格：宿主对每个 @deepseek-ai/dsh-* peer 做同一套 semver 判定。
   const tools = manifest.peerDependencies?.["@deepseek-ai/dsh-tools"];
-  assert.equal(tools, ">=0.2.2-rc.1 <0.3.0", "dsh-tools peer 应与 compatibility.dsh 同风格区间");
+  assert.equal(tools, ">=0.2.2-rc.1 <0.4.0", "dsh-tools peer 应与 compatibility.dsh 同风格区间");
   // 不要顺手加 engines.dsh：宿主一旦看到它，就只认它、完全忽略 peer，
   // 而它的语义没有在本机宿主上实测过，赌错的后果是插件被判不兼容。
   assert.equal(manifest.engines?.dsh, undefined, "未实测的 engines.dsh 不要加");
