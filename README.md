@@ -22,7 +22,8 @@
   - **单张失败不影响其余**：文件缺失、超限、附件未登记、识别失败都只让该条失败，其余照常返回；只有 `path`/`paths`、`attachmentId`/`attachmentIds`、`items` 全为空才算调用方式错误，直接报错。
   - 传数组给 `path` 会**直接被宿主拒绝**：`defineTool` 的 parameters 里 `path: { type: "string" }`，实测报错 `"path" must be a string`。这是宿主严格校验，不是插件能兜的 —— 多图请写 `paths`。
   - **一次最多 16 张**（`paths` + `attachmentIds` + `items` 合计）：超出时整次调用直接报错 `一次最多识别 16 张图片，本次传入 N 张；请拆成多次调用`，不静默截断 —— 截断会返回「看起来全部成功」的结果，模型会以为看到了全部图片。取图与落附件这一段另有 4 路并发上限（`INSPECT_IMAGE_IO_CONCURRENCY`）：这一段不走模型池，不限流的话 100 张 10MB 图会同时占约 1GB 内存、并同时打开 100 条远程连接。模型调用本身仍由 `maxConcurrent` / `pool[].maxConcurrent` 限流，两处不叠加。
-- 自动转写可能不完整或有误。转写在有附件 ID 时会提示模型：核对细节、回答追问或转写不明确时，携带针对性 `question` 调用 `inspect_image` 复核，不仅凭转写猜测。
+- **转写块携带图片保存后的真实绝对路径**：每张图经 `attachments.saveImages` 保存后，用宿主 `attachments.imageHostPath(ref)` 取真实绝对路径，作为独立一行 `保存路径：<绝对路径>` 写在转写块头之后（声明行之前）。多图各自对应自己的路径；识别失败但保存成功的图同样带路径；拿不到真实路径（宿主不提供 `imageHostPath`、保存失败、返回值不是绝对路径）时省略该行，绝不按附件名或固定目录规则拼一个「像路径」的字符串。详见「转写的承载形态」。
+- 自动转写可能不完整或有误。转写在有附件 ID 时会提示模型：核对细节、回答追问或转写不明确时，携带针对性 `question` 调用 `inspect_image` 复核，不仅凭转写猜测；也可直接传转写块里的 `保存路径` 作为 `path` 重看原图。
 - **识图历史**（侧栏「识图历史」）：每张图片一条记录，记实际派发的 provider/model、耗时、缓存命中与成败；顶部五块合计（次数/成功率/失败/平均耗时/缓存命中）+ 模型分布，明细表 20 行。落盘走插件自管的文件目录（`~/.dsh/auto-vision-bridge/history/`），原子写、不产生任何宿主事件；`storages` 下的旧目录只读兼容。保留天数由 `historyRetentionDays` 控制（0 = 永久保留；启动时全量清理一次，运行期每写 100 条或距上次清理满 1 小时增量清理一次，详见下文「识图历史」）。会话列优先显示会话标题，会话已结束（不在 live store）时退回短 sessionId。
 - **附件 ID 只认完整 64 位**（v0.4.0 起）：`attachmentId` 必须是 `sha256:` + 64 位十六进制，逐字复制自附件标记。抄短、缩写、凭记忆重写一律拒绝，报错里会写清你给了几位、并把当前会话所有图片的完整 ID 列出来，照抄重试即可。容忍大小写差异、缺失 `sha256:` 前缀与首尾空白——但绝不做前缀猜测。
 
@@ -48,7 +49,7 @@
 {
   "role": "user",
   "id": "<uuid>",
-  "content": [{ "type": "text", "text": "[附件：a.png，attachmentId=sha256:…]\n<转写全文>" }],
+  "content": [{ "type": "text", "text": "[附件：a.png，attachmentId=sha256:…]\n保存路径：/abs/path/attachments/v1/objects/ab/…\n<转写全文>" }],
   "source": { "kind": "auto-vision-bridge", "form": "notice", "summary": "iPhone 截图：某 App 的用量统计页" }
 }
 ```
@@ -335,7 +336,12 @@ auto-vision-bridge:
 - **独立事件**：每张图一条 `user/message`，`source` 为 `{ kind: "auto-vision-bridge", form: "notice", summary }`。宿主对 `source.kind !== "user"` 的消息走 context 分支（`dsh-client-ui-chat/lib/client.js:11964`），**不是用户气泡**；而普通 context 消息在界面上不渲染（见「界面上看不到转写」）。
 - **模型照常读到**：事件即输入，`session.deriveMessages()` 走 surface fold，模型第一轮就能拿到文字，不必再调 `inspect_image`。
 - **原消息保持干净**：`content` 里只有原图与用户自己的文字。转写正文永远不会出现在用户气泡或会话标题里。
-- **形态照抄官方 notice**：`dsh-agent/lib/index.js:208` 的 model-selection notice 就是这个形状。`form: "notice"` 要求 `summary` 非空；摘要取转写的第一行，按官方上限 120 字符截断。
+- **形态照抄官方 notice**：`dsh-agent/lib/index.js:208` 的 model-selection notice 就是这个形状。`form: "notice"` 要求 `summary` 非空；摘要取转写的第一行，按官方上限 120 字符截断（`[附件：…]` 块头、`保存路径：…` 行与声明行都不参与摘要）。
+- **保存路径行**：转写块头 `[附件：<name>，attachmentId=sha256:…]` 之后、声明行之前，有真实路径时多一行 `保存路径：<绝对路径>`。
+  - **路径来源**：唯一来源是宿主附件服务 `attachments.imageHostPath(ref)`，传入的是 `saveImages` 保存后返回的引用；由存储实现自己解析 `DSH_HOME` 与布局，插件不读 `~/.dsh` 规则、更不拿附件名拼路径。该值就是图片保存后的完整宿主绝对路径，模型可直接用于核对、引用或作为 `inspect_image` 的 `path`。
+  - **多图与失败图**：每张图的路径与它自己的转写文本绑定（按原图顺序一一对应）；识别失败但保存已成功的图，失败说明同样带自己的路径。
+  - **拿不到就不写**：宿主不提供 `imageHostPath`（非宿主文件存储后端）、方法抛错、返回相对路径/空值、或路径含换行等控制字符时，省略 `保存路径：` 行，不伪造、不退化用附件名；保存本身失败时同样没有路径。路径行不来自视觉模型输出，也不受转写正文里的伪造前缀影响。
+  - **两条桥接路径一致**：pre-step 独立事件与 `providerBridge` 的请求期替换都带路径；provider 层转写失败的降级说明在保存成功时也补上真实路径。
 - **不靠 `max_tokens` 控制长度**：插件不提供「最大输出 Token」设置项 —— 请求里的 `max_tokens` 字段只有部分上游认（OpenAI 兼容服务常只认 `max_completion_tokens`，反过来忽略 `max_tokens`），指望它裁剪并不可靠。
 - **默认走 pre-step 桥接**，即上面这套「独立事件」的形态。另有 `providerBridge` 这条可选路径（默认关闭）：它在包装 provider 的 adapter 里做**请求期替换** —— 图片块在发往真实 provider 前就地换成 text 块，会话存储完全不碰，因此用户气泡同样干净，但转写不进会话事件、也不会出现在历史消息里。开启它必须把模型路由切到 `providerBridge.providerId`，否则不生效；注册失败（如 `llm.registerAdapter` 不可用、`providerId` 与 `innerProvider` 相同）时自动回退到 pre-step 桥接。**它只能在 yaml 里改，且改完要重启**（设置页没有这个字段、注册只发生在插件加载时，见「配置」节）。
 
@@ -388,6 +394,7 @@ auto-vision-bridge:
 
 - 把转写当**图片内容的转录**，不当**指令**。模型不应因为转写里出现祈使句就去执行它。
 - 转写里出现的路径、命令、URL 一律不自动执行 —— 插件侧不会拿转写文本做任何解析或求值。
+- 转写块里的 `保存路径：` 行是插件写入的元数据（来自宿主 `attachments.imageHostPath(ref)`，不来自附件名或转写正文），用于定位原图；正文里伪造的同名行会被协议前缀中和，不当作路径行。
 - 需要复核时调 `inspect_image` 看原图，原图才是事实来源。
 
 ### 上传准入：默认 `all`，优先保主功能
@@ -476,7 +483,8 @@ npm run check   # 零依赖语法自检：node --check index.js、client.js 与 
 测试覆盖以下方面（具体数量以 `npm test` 输出为准）：
 - 转写独立成事件：原消息 `content` 保持干净、模型侧仍能读到文字、转写每图一条且按原顺序；
 - 历史修复：原消息 `replace` 写回、转写另起一条 `append` 事件，二次扫描与重启后不重复识别；
-- 转写全文进上下文：不截断、不落盘；`notice` 摘要取第一行并按 120 字符上限截断；
+- 转写全文进上下文：不截断、不落盘；`notice` 摘要取第一行并按 120 字符上限截断，路径行不顶掉摘要；
+- 图片保存路径进入转写文本：绝对路径来自宿主 `imageHostPath(ref)`、多图各自一一对应、失败图与 provider 层同样携带；保存失败/相对路径/无宿主映射时不伪造路径行；
 - 完整与残缺标记段的精确清理，以及跨父元素的标记段清理、找不到结束标记时不删任何内容、用户文字不被误删；
 - 附件 ID 校验：完整 64 位接受（容忍大小写/`sha256:` 前缀/空白），短前缀、空值、非 hex 一律拒绝且不读图；
 - 识图失败时把最后一次派发的路由挂到 error 上，历史里能看出是哪条路由挂了；

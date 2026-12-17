@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { BRIDGE_END, BRIDGE_START } from "../lib/markers.js";
 export function testConfig(overrides = {}) {
   return {
@@ -121,6 +122,49 @@ export function fakeAttachments(options = {}) {
         refs.push(ref);
       }
       return refs;
+    },
+  };
+}
+
+/**
+ * 带「图片保存后真实绝对路径」语义的假附件服务。
+ *
+ * saveImages 按完整 sha256 生成内容寻址引用（与真实宿主一样，不同图片的引用不同），
+ * imageHostPath(ref) 再按引用给出一个非常规的宿主绝对路径 —— 用来验证插件只是
+ * 原样使用宿主返回值，没有按 ~/.dsh 的固定目录或附件名自行推导。
+ */
+export function hostPathAttachments({ failSave = false } = {}) {
+  const saved = [];
+  const hostPathCalls = [];
+  const hostPathOf = (ref) => {
+    const hex = String(ref.attachmentId).replace(/^sha256:/, "");
+    return `/var/tmp/avb-host/objects/${hex.slice(0, 2)}/${hex}`;
+  };
+  return {
+    saved,
+    hostPathCalls,
+    hostPathOf,
+    async readImage(ref) {
+      return { ref, data: Buffer.from(`image-bytes:${ref.attachmentId}`), mediaType: "image/png" };
+    },
+    async saveImages(inputs) {
+      if (failSave) throw new Error("附件存储写入失败：磁盘已满");
+      const refs = inputs.map((input) => {
+        const hex = createHash("sha256").update(input.data).digest("hex");
+        const ref = {
+          attachmentId: `sha256:${hex}`,
+          name: input.name,
+          mediaType: input.mediaType,
+          bytes: input.data.byteLength,
+        };
+        saved.push({ ref, bytes: input.data });
+        return ref;
+      });
+      return refs;
+    },
+    imageHostPath(ref) {
+      hostPathCalls.push(ref);
+      return hostPathOf(ref);
     },
   };
 }

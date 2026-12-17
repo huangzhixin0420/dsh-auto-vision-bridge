@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createVisionBridgeAdapter } from "../lib/provider-bridge.js";
 import { VisionClient } from "../lib/vision-client.js";
-import { attachment, fakeAttachments, fakeLlm, imageMessage, testConfig } from "./helpers.js";
+import { attachment, fakeAttachments, fakeLlm, hostPathAttachments, imageMessage, testConfig } from "./helpers.js";
 
 const BRIDGE_PROVIDER = "vision-bridge";
 const INNER_PROVIDER = "c2a";
@@ -46,16 +46,20 @@ function harness({
   recognition = "图里是一只橘猫",
   recognitionError = null,
   history = null,
+  imageHostPath = null,
+  customAttachments = null,
 } = {}) {
   const seen = [];
   const reads = [];
   const recognitions = [];
-  const attachments = fakeAttachments({
+  const attachments = customAttachments ?? fakeAttachments({
     readImage(ref) {
       reads.push(ref.attachmentId);
       return { ref, data: Buffer.from(`bytes:${ref.attachmentId}`) };
     },
   });
+  // 可选的真实宿主路径能力：给了就模拟 attachments.imageHostPath(ref)。
+  if (typeof imageHostPath === "function") attachments.imageHostPath = imageHostPath;
   const llm = fakeLlm({
     [`${INNER_PROVIDER}/${VISION_MODEL}`]: recognition,
     [`${INNER_PROVIDER}/${TEXT_MODEL}`]: (options) => {
@@ -489,4 +493,73 @@ test("记账抛错不影响转写：历史是旁路", async () => {
   await streamOnce(h.adapter, messages);
   const forwarded = h.seen.at(-1).messages.flatMap((m) => m.content).filter((b) => b.type === "text");
   assert.ok(forwarded.some((b) => b.text.includes("识别仍然成功")));
+});
+
+// ── 图片保存后的真实绝对路径进入转写文本 ─────────────────────────────
+
+test("provider 层转写带图片保存后的真实绝对路径：多图各自对应不串", async () => {
+  // 用完整 sha256 生成保存引用：两张不同图片的引用与宿主路径都不同，
+  // 才能验证「第 N 张图带第 N 张图的路径」而不是靠相同的假引用蒙混过关。
+  const custom = hostPathAttachments();
+  const h = harness({
+    customAttachments: custom,
+    imageHostPath: (ref) => custom.hostPathOf(ref),
+    recognition: (image) => `识别:${image.attachmentId}`,
+  });
+  const messages = [imageMessage([
+    { type: "image", attachment: attachment("sha256:aaa", "a.png") },
+    { type: "image", attachment: attachment("sha256:bbb", "b.png") },
+  ])];
+
+  await streamOnce(h.adapter, messages);
+
+  const content = h.seen[0].messages[0].content;
+  const texts = content.filter((block) => block.type === "text").map((block) => block.text);
+  assert.equal(texts.length, 2, "两张图应各产出一段转写");
+
+  // 保存后的引用按实际字节对应回原图；路径由宿主针对保存后的引用返回。
+  const savedA = custom.saved.find((item) => item.bytes.equals(Buffer.from("image-bytes:sha256:aaa")));
+  const savedB = custom.saved.find((item) => item.bytes.equals(Buffer.from("image-bytes:sha256:bbb")));
+  assert.ok(savedA && savedB);
+  const pathA = custom.hostPathOf(savedA.ref);
+  const pathB = custom.hostPathOf(savedB.ref);
+  assert.notEqual(pathA, pathB);
+
+  assert.match(texts[0], /识别:sha256:aaa/);
+  assert.match(texts[1], /识别:sha256:bbb/);
+  assert.ok(texts[0].includes(`保存路径：${pathA}`), "第 1 张图必须带自己的完整绝对路径");
+  assert.ok(texts[1].includes(`保存路径：${pathB}`), "第 2 张图必须带自己的完整绝对路径");
+  assert.equal(texts[0].includes(pathB), false, "路径不能串到另一张图的转写里");
+  assert.equal(texts[1].includes(pathA), false);
+});
+
+test("provider 层转写失败说明也带保存路径；宿主拿不出真实路径时不伪造", async () => {
+  const custom = hostPathAttachments();
+  const h = harness({
+    customAttachments: custom,
+    recognitionError: new Error("视觉路由 429"),
+    imageHostPath: (ref) => custom.hostPathOf(ref),
+  });
+  const messages = [imageMessage([
+    { type: "image", attachment: attachment("sha256:pbad", "坏图.png") },
+  ])];
+
+  await streamOnce(h.adapter, messages);
+
+  const text = h.seen[0].messages[0].content.map((block) => block.text ?? "").join("\n");
+  assert.match(text, /图片转写失败/);
+  assert.match(text, /429/);
+  const saved = custom.saved.find((item) => item.bytes.equals(Buffer.from("image-bytes:sha256:pbad")));
+  assert.ok(saved, "失败发生在保存之后，保存引用应存在");
+  assert.ok(text.includes(`保存路径：${custom.hostPathOf(saved.ref)}`), "失败说明同样要带真实保存路径");
+
+  // 对照组：宿主没有 imageHostPath（旧后端）时省略路径行，不按文件名猜路径。
+  const plain = harness({ recognitionError: new Error("视觉路由 429") });
+  const plainMessages = [imageMessage([
+    { type: "image", attachment: attachment("sha256:pbad2", "坏图2.png") },
+  ])];
+  await streamOnce(plain.adapter, plainMessages);
+  const plainText = plain.seen[0].messages[0].content.map((block) => block.text ?? "").join("\n");
+  assert.match(plainText, /图片转写失败/);
+  assert.equal(plainText.includes("保存路径："), false);
 });
